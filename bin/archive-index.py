@@ -15,9 +15,16 @@ from __future__ import annotations
 
 import argparse
 import hashlib
+import re
 import sys
 import time
 from pathlib import Path
+
+# 生成模式（产物自描述）：INDEX.md 头部写明 `> 生成模式：X`，`--check` 据此判「口径不符（判不了）」而非「过期」。
+# 目前只有一种生成模式（本机）；同族 majiu-archive-index.py 已因第二模式（--with-library）踩过假红：
+# 本机恒按本机口径重建，对云端生成的产物必然判 rc=1。三态以上不许把「判不了」压成「过期」。
+MODE_LOCAL = "本机"
+MODE_LINE = "> 生成模式："
 
 # 处置结论分两张表（2026-11-21 审计 P1-2）：
 #   EXACT  —— 精确文件名 → 可以写「这一份的取证事实」（如 356,687 封）；
@@ -110,7 +117,7 @@ def sha16(p: Path) -> str:
     return h.hexdigest()[:16]
 
 
-def build(root: Path) -> tuple[str, int, int]:
+def build(root: Path, mode: str = MODE_LOCAL) -> tuple[str, int, int]:
     rows = []
     for p in sorted(root.iterdir()):
         if p.name == "INDEX.md" or p.name.startswith("."):
@@ -128,6 +135,7 @@ def build(root: Path) -> tuple[str, int, int]:
     lines = [
         "# `~/WorkBuddy/_archive` 归档索引",
         "",
+        f"{MODE_LINE}{mode}（`--check` 按此行判口径；不符 = 判不了 rc=3，不是过期）",
         f"> 由 `wb-local-infra/bin/archive-index.py` 生成 {time.strftime('%Y-%m-%d %H:%M')}｜"
         f"{len(rows)} 项 / **{human(total)}**",
         "> 二进制归档不进云端资料库、不进 git；本索引可检索，产物可随时重建（勿手工编辑）。",
@@ -160,9 +168,15 @@ def build(root: Path) -> tuple[str, int, int]:
 
 
 def normalize(text: str) -> str:
-    """去掉「生成时间」行后比对——时间戳每次都不同，不能算漂移。"""
+    """去掉「生成时间」行后比对——时间戳每次都不同，不能算漂移。「生成模式」行保留，口径本身参与比对。"""
     keep = [ln for ln in text.splitlines() if not (ln.startswith("> 由 ") and "生成 " in ln)]
     return "\n".join(keep).strip()
+
+
+def detect_mode(text: str) -> str | None:
+    """读产物自己声明的生成模式；无声明（旧产物）→ None，按现状逻辑比对。"""
+    m = re.search(r"^> 生成模式：(.+?)（", text, re.M)
+    return m.group(1).strip() if m else None
 
 
 def main() -> int:
@@ -170,7 +184,7 @@ def main() -> int:
     ap.add_argument("--dir", default=str(Path.home() / "WorkBuddy" / "_archive"))
     ap.add_argument("--print-only", action="store_true", help="只打印不写盘")
     ap.add_argument("--check", action="store_true",
-                    help="与现有 INDEX.md 比对（忽略生成时间行）：0=一致 1=过期 2=无法比对")
+                    help="与现有 INDEX.md 比对（忽略生成时间行）：0=一致 1=过期 2=无法比对 3=口径不符（判不了）")
     a = ap.parse_args()
     root = Path(a.dir)
     if not root.is_dir():
@@ -182,7 +196,14 @@ def main() -> int:
         if not idx.exists():
             print(f"无法比对：{idx} 不存在（先跑一次重建）")
             return 2
-        if normalize(idx.read_text(encoding="utf-8")) == normalize(text):
+        old = idx.read_text(encoding="utf-8")
+        declared = detect_mode(old)
+        if declared is not None and declared != MODE_LOCAL:
+            # 产物是按别的口径生成的，本机重建必然文本不等 —— 这是「判不了」，不是「过期」。
+            print(f"口径不符（判不了，非过期）：INDEX.md 声明「{declared}」，本机只能按「{MODE_LOCAL}」重建 —— "
+                  f"请到该口径所在的机器/环境执行 --check，不要在本机重建覆盖")
+            return 3
+        if normalize(old) == normalize(text):
             print(f"索引最新：{n} 项 / {human(total)}")
             return 0
         print(f"索引已过期：{idx} 与当前目录不一致 —— 跑 `python3 {Path(__file__).name}` 重建")
