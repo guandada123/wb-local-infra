@@ -1,0 +1,5 @@
+# gitleaks 凭据扫描配置 —— 极简版（2026-12-02 审计 P1-8）
+# 只恢复默认规则集，不放任何 allowlist：Claw 的教训是「无规则 config = 关掉全部检查」，
+# 而 allowlist 会制造假阴性。如确需豁免，必须先轮换对应凭据并写明提交哈希。
+[extend]
+  useDefault = true
