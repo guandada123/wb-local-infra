@@ -294,7 +294,7 @@ class TestCheckFailSafe(unittest.TestCase):
 
     def _run(self):
         env = {**os.environ,
-               "REPO_OVERRIDE": str(self.repo),
+               "REPO_OVERRIDE": str(self.repo), "ENV_PERM_FILES": "",
                "LOG_OVERRIDE": str(self.tmp / "chk.log"),
                "AGENTS": str(self.agents),
                "LIVE_BIN": str(self.live),
@@ -307,8 +307,8 @@ class TestCheckFailSafe(unittest.TestCase):
         """负样本（防"测试永远红"）：一切正常时必须报 OK。"""
         r = self._run()
         self.assertIn("OK:", r.stdout, f"正常态未报 OK\nstdout={r.stdout}\nstderr={r.stderr}")
-        # OK 行要自己证明五类都跑过：否则谁把某类检查删了，日志照样一片 OK（静默弱化）
-        self.assertIn("五类通过", r.stdout, f"OK 行未体现检查类数\nstdout={r.stdout}")
+        # OK 行要自己证明六类都跑过：否则谁把某类检查删了，日志照样一片 OK（静默弱化）
+        self.assertIn("六类通过", r.stdout, f"OK 行未体现检查类数\nstdout={r.stdout}")
 
     def test_missing_active_list_is_not_ok(self):
         """active.txt 丢失 → 快照检查失败，必须报问题而不是 OK。"""
@@ -351,7 +351,7 @@ class TestCheckFailSafe(unittest.TestCase):
         arc.mkdir()
         (arc / "a.tgz").write_bytes(b"x")
         self._install_index_script()
-        env = {**os.environ, "REPO_OVERRIDE": str(self.repo), "LOG_OVERRIDE": str(self.tmp / "chk.log"),
+        env = {**os.environ, "REPO_OVERRIDE": str(self.repo), "ENV_PERM_FILES": "", "LOG_OVERRIDE": str(self.tmp / "chk.log"),
                "AGENTS": str(self.agents), "LIVE_BIN": str(self.live),
                "CLAW_HOME": str(self.tmp / "no-claw"), "DRY_RUN": "1", "ARCHIVE_DIR": str(arc)}
         r = subprocess.run(["/bin/bash", str(self.CHECK)], capture_output=True, text=True, timeout=120, env=env)
@@ -365,7 +365,7 @@ class TestCheckFailSafe(unittest.TestCase):
         每日检查从未真正执行也不报错；node 不在 PATH → 卡片发送失败、告警静默丢失。
         """
         env = {"PATH": "/usr/bin:/bin:/usr/sbin:/sbin",   # 故意不继承 os.environ
-               "REPO_OVERRIDE": str(self.repo), "LOG_OVERRIDE": str(self.tmp / "chk.log"),
+               "REPO_OVERRIDE": str(self.repo), "ENV_PERM_FILES": "", "LOG_OVERRIDE": str(self.tmp / "chk.log"),
                "AGENTS": str(self.agents), "LIVE_BIN": str(self.live),
                "CLAW_HOME": str(self.tmp / "no-claw"), "DRY_RUN": "1"}
         r = subprocess.run(["/bin/bash", str(self.CHECK)], capture_output=True, text=True,
@@ -416,7 +416,7 @@ class TestCheckFailSafe(unittest.TestCase):
         # 后者会因状态文件刚被删而被判为「首次过期（1 天）< 7 天阈值」→ 不推卡，
         # 于是 `assertIn("总册已过期")` 必然红（实测就这样红的，且现象伪装成产品 bug）。
         env = {**os.environ,
-               "REPO_OVERRIDE": str(self.repo), "LOG_OVERRIDE": str(self.tmp / "chk.log"),
+               "REPO_OVERRIDE": str(self.repo), "ENV_PERM_FILES": "", "LOG_OVERRIDE": str(self.tmp / "chk.log"),
                "AGENTS": str(self.agents), "LIVE_BIN": str(self.live),
                "CLAW_HOME": str(self.tmp / "no-claw"), "DRY_RUN": "1",
                # 2026-11-28（T-045）：本测试会以各种 DRY_RUN 组合调用检查器，

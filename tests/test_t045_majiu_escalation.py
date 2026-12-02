@@ -71,7 +71,7 @@ def _run(majiu_file: Path) -> str:
     """跑一次 DRY_RUN，返回「总册「...」」里的内容。"""
     env = {**os.environ, "MAJIU_FILE": str(majiu_file), "DRY_RUN": "1",
            "MAJIU_STATE_OVERRIDE": str(_ISO),    # 隔离位：只换文件位置，不换判据
-           "REPO_OVERRIDE": str(_REPO), "LOG_OVERRIDE": str(Path("/tmp") / "t045-chk.log"),
+           "REPO_OVERRIDE": str(_REPO), "ENV_PERM_FILES": "", "LOG_OVERRIDE": str(Path("/tmp") / "t045-chk.log"),
            "AGENTS": str(_REPO.parent / "agents"), "LIVE_BIN": str(_REPO.parent / "live"),
            "CLAW_HOME": str(_REPO.parent / "no-claw")}
     r = subprocess.run(["bash", str(SCRIPT)], capture_output=True, text=True, env=env, timeout=300)

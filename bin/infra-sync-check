@@ -1,10 +1,11 @@
 #!/usr/bin/env bash
-# infra-sync-check：每日校验中台基础设施的五类漂移
+# infra-sync-check：每日校验中台基础设施的六类漂移
 #   ① 脚本：仓内 bin/ ↔ 已部署 ~/.local/bin 逐字节一致（tests/test_deploy_sync.py）
 #   ② plist：live → 仓内 launchd/ 快照是否过期（DR 基线不过期才可恢复）
 #   ③ 归档索引：_archive 变动后 INDEX.md 是否过期
 #   ④ cwd 锚点：自动化工作目录是否还在（删了会让自动化失联）
 #   ⑤ 马厩归档总册：台账/档案/归档区变了而总册没重跑（云端那份即过期）
+#   ⑥ .env 权限：真 .env 必须 600（在 gitignore 里，pre-commit 永远扫不到 —— 2026-12-02 审计 P1-1）
 # 全绿 → 静默（只写日志）；有漂移 → push_card 推飞书（一张卡，按类分节）。
 #
 # 🔴 FAIL-SAFE 铁律（2026-11-20 审计 P0-1 修复）：
@@ -216,10 +217,27 @@ if [ -f "$ANCHORS" ]; then
   fi
 fi
 
-# ---------- 汇总（五类都真通过才 OK） ----------
-if [ -z "$script_issue" ] && [ -z "$plist_issue" ] && [ -z "$idx_issue" ] && [ -z "$anchor_issue" ] && [ -z "$majiu_issue" ]; then
+# ---------- ⑥ .env 权限（在 gitignore 里，pre-commit 扫不到，只能在此守） ----------
+envperm_issue=""
+# 路径列表可被 ENV_PERM_FILES 覆盖（测试隔离位，同 AGENTS/ARCHIVE_DIR 惯例）；
+# 默认覆盖四个带 .env 的仓。文件不存在 = 未配置，不算漂移。
+ENV_PERM_FILES="${ENV_PERM_FILES:-$HOME/WorkBuddy/Claw/.env $HOME/WorkBuddy/QuantTradingSystem/.env $HOME/WorkBuddy/StockInsight/.env $HOME/WorkBuddy/project-monitor-fusion/.env}"
+for f in $ENV_PERM_FILES; do
+  [ -f "$f" ] || continue
+  mode="$(stat -f '%Lp' "$f" 2>/dev/null)"
+  if [ -z "$mode" ]; then
+    envperm_issue="${envperm_issue}${f} 权限不可读(stat 失败)；"
+    log "ERROR(envperm): stat 失败 $f"
+  elif [ "$mode" != "600" ]; then
+    envperm_issue="${envperm_issue}${f} 是 ${mode}（应 600）；"
+    log "DRIFT(envperm): $f mode=$mode"
+  fi
+done
+
+# ---------- 汇总（六类都真通过才 OK） ----------
+if [ -z "$script_issue" ] && [ -z "$plist_issue" ] && [ -z "$idx_issue" ] && [ -z "$anchor_issue" ] && [ -z "$majiu_issue" ] && [ -z "$envperm_issue" ]; then
   n_bin="$("$PY" -c 'import pathlib,sys;print(sum(1 for f in (pathlib.Path(sys.argv[1])/"bin").iterdir() if f.is_file()))' "$REPO" 2>/dev/null || echo "?")"
-  ok_line="OK: 五类通过（脚本一致 ${n_bin} 个 / plist 快照 / 归档索引 / cwd 锚点 / 马厩总册）"
+  ok_line="OK: 六类通过（脚本一致 ${n_bin} 个 / plist 快照 / 归档索引 / cwd 锚点 / 马厩总册 / .env 权限）"
   log "$ok_line"
   [ "${DRY_RUN:-0}" = "1" ] && echo "$ok_line"
   exit 0
@@ -227,8 +245,8 @@ fi
 
 # DRY_RUN=1：只打印不推送（验证失败路径用，零刷群副作用）
 if [ "${DRY_RUN:-0}" = "1" ]; then
-  echo "DRY_RUN: 将推送——脚本「${script_issue:-无}」/ plist「${plist_issue:-无}」/ 索引「${idx_issue:-无}」/ 锚点「${anchor_issue:-无}」/ 总册「${majiu_issue:-无}」"
-  log "DRY_RUN: 脚本「${script_issue:-无}」/ plist「${plist_issue:-无}」/ 索引「${idx_issue:-无}」/ 锚点「${anchor_issue:-无}」/ 总册「${majiu_issue:-无}」"
+  echo "DRY_RUN: 将推送——脚本「${script_issue:-无}」/ plist「${plist_issue:-无}」/ 索引「${idx_issue:-无}」/ 锚点「${anchor_issue:-无}」/ 总册「${majiu_issue:-无}」/ env「${envperm_issue:-无}」"
+  log "DRY_RUN: 脚本「${script_issue:-无}」/ plist「${plist_issue:-无}」/ 索引「${idx_issue:-无}」/ 锚点「${anchor_issue:-无}」/ 总册「${majiu_issue:-无}」/ env「${envperm_issue:-无}」"
   exit 0
 fi
 
@@ -243,6 +261,8 @@ args=(--title "🟠 中台基础设施漂移" --level warning)
 修法：python3 ~/WorkBuddy/wb-local-infra/bin/archive-index.py（重建 _archive/INDEX.md）")
 [ -n "$majiu_issue" ] && args+=(--section "⑤ 马厩归档总册" "${majiu_issue}
 修法：python3 ~/WorkBuddy/wb-local-infra/bin/majiu-archive-index.py --with-library --out ~/WorkBuddy/马厩归档总册.md，然后**把这份覆盖到资料库「马厩归档总册」文档**（本机侧无法自动上传；只重建本机文件，资料库那份仍是旧的）")
+[ -n "$envperm_issue" ] && args+=(--section "⑥ .env 权限" "${envperm_issue}
+修法：chmod 600 <该 .env>（任何本机用户/进程可读 = 凭据暴露面）")
 "$PY" "$HOME/.local/bin/push_card.py" "${args[@]}" 2>>"$LOG" || log "push_card 失败（见上）"
 # T-045 去重：这一轮因「总册连续过期」进卡片时打标记，后续每天不再重复推
 [ -n "$majiu_issue" ] && majiu_mark_pushed
