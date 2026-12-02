@@ -4,7 +4,7 @@
   <key>Label</key><string>agent-autoloop</string>
   <key>ProgramArguments</key><array><string>/Users/guan/.workbuddy/binaries/python/versions/3.13.12/bin/python3.13</string><string>/Users/guan/.agent-autoloop/bin/launch-node.py</string></array>
   <key>EnvironmentVariables</key><dict><key>AGENT_AUTOLOOP_HOME</key><string>/Users/guan/.agent-autoloop</string><key>AUTOLOOP_MAX_ROUNDS</key>
-    <string>60</string>
+    <string>90</string>
     <key>PATH</key><string>/opt/homebrew/Cellar/node@24/24.22.2_2/bin:/opt/homebrew/bin:/usr/local/bin:/usr/bin:/bin:/usr/sbin:/sbin</string></dict>
   <key>RunAtLoad</key><true/>
   <key>KeepAlive</key><true/>

@@ -63,7 +63,9 @@ if [ "$MODE" = "regen" ]; then
     echo "# 换机恢复：本机用户名硬编码在 plist 内部（launchd 不支持 ~），恢复前需替换为新用户名。"
     echo "# 重建：./install.sh --regen-active[-apply]（新装/卸载 launchd job 后跑一次）"
     n_deploy=0; n_adhoc=0
-    for f in "$AGENTS"/com.user.*.plist; do
+    # 2026-12-02 审计修复：非 com.user 前缀但由本仓管理的 plist 也纳入（当前仅
+    # agent-autoloop.plist，快照在 launchd/ 内、曾因前缀过滤成为 DR 盲区）。
+    for f in "$AGENTS"/com.user.*.plist "$AGENTS"/agent-autoloop.plist; do
       [ -f "$f" ] || continue
       name="$(basename "$f")"
       if [ -f "$CLAW_DEPLOY/$name" ]; then
@@ -74,7 +76,7 @@ if [ "$MODE" = "regen" ]; then
     done
   } > "$tmp"
   # 统计必须在移动/删除 tmp 之前算（踩过：先 mv 再 grep → 文件不存在，统计恒 0）
-  n_d="$(grep -c '^\[deploy\]' "$tmp" || true)"; n_a="$(grep -cE '^ +com\.user' "$tmp" || true)"
+  n_d="$(grep -c '^\[deploy\]' "$tmp" || true)"; n_a="$(grep -cE '^ +[A-Za-z]' "$tmp" || true)"
   if [ "$APPLY" -eq 1 ]; then
     # 不另存 .bak：active.txt 在 git 里，历史可回溯，本地备份只会堆垃圾
     mv "$tmp" "$OUT"; echo "✅ 已重建 $OUT"
