@@ -20,7 +20,7 @@
 |---|---|---|---|---|---|
 | launchd 配置（38 个 job） | ~/Library/LaunchAgents | `wb-local-infra/launchd/` 快照（install.sh --plists 可恢复）+ active.txt 清单 | ✅ 离机（私有仓） | 12-02 审计：live ↔ 快照逐字节一致；`agent-autoloop.plist` 漂移已回写（c4270c6） | `com.user.*` 外的 job 已纳入清单（12-02 起） |
 | 中台配置/凭据 `~/.agent-autoloop`（feishu.json、rules.json、master.key 等） | ~/.agent-autoloop | `com.user.autoloop-backup` 每日 23:40 → `/Volumes/ZHITAI/backups/agent-autoloop` | ⚠️ **同机异卷**（内盘→外盘），无离机副本 | 12-02 审计确认覆盖关系 | 🔴 无离机副本；master.key/feishu.json 泄漏面受 600 权限保护 |
-| WorkBuddy 自动化定义（93 条） | ~/.workbuddy/workbuddy.db | `workbuddy.db.bak-*`（db_backup_rotate 按 7 天滚动，走废纸篓） | ❌ 本机 | 轮转任务随磁盘巡检运行 | ⚠️ 仅 7 天窗口；自动化 prompt 无独立导出——单点最重的一项 |
+| WorkBuddy 自动化定义（242 条含已删，93 激活） | ~/.workbuddy/workbuddy.db | `com.user.automation-export` 每周日 00:35 只读导出 JSON → **wb-local-infra 私有仓**（latest + history 滚动 8 份） | ✅ 离机（git push） | 2026-12-03 首跑 242 条已推送（76b6234）；幂等复跑跳过 | 缺口一号已关闭；改动自动化后等周日快照，急时可手动跑脚本 |
 | 各仓 `.env`（4 个） | 各仓根 | **无备份（有意）**：凭据类不备份，泄漏面靠 600 权限 + infra-sync-check 每日守 | — | 12-03 infra-sync-check 首跑即抓到 PMF 644 | 丢失需重新申请凭据（可接受） |
 
 ## 三、可再生类（脚本重算，不设备份，只设重算入口）
@@ -34,7 +34,7 @@
 
 ## 四、已知缺口（按优先级）
 
-1. 🔴 **WorkBuddy 自动化定义只有 7 天滚动备份且不离机**——93 条 prompt 是多年积累，丢了等于重建整个调度体系。候选解法：每周把 `automation_update list` 的 JSON 导出推进 `workbuddy-user-memory` 私有仓（复用现有离机通道）。
+1. ~~🔴 WorkBuddy 自动化定义只有 7 天滚动备份且不离机~~ **已关闭（2026-12-03）**：`com.user.automation-export` 每周日 00:35 导出全量 JSON 进 wb-local-infra 私有仓
 2. 🟡 `~/.agent-autoloop` 备份为同机异卷、无离机副本。
 3. 🟡 `wb-offsite-mirror`（03:20）目标与源同在 /Volumes/ZHITAI 物理卷——**名字叫 offsite，实际不离机**（12-02 审计 N4），它保护的是内盘数据对外盘的副本，不防盘损。
 4. ⚪ `每日数据备份 00:10`（WorkBuddy 自动化）的覆盖范围未核实——列入下次审计。

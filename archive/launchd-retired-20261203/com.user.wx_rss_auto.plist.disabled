@@ -1,0 +1,23 @@
+<?xml version="1.0" encoding="UTF-8"?>
+<!DOCTYPE plist PUBLIC "-//Apple//DTD PLIST 1.0//EN" "http://www.apple.com/DTDs/PropertyList-1.0.dtd">
+<plist version="1.0">
+<dict>
+    <key>Label</key>
+    <string>com.user.wx_rss_auto</string>
+    <key>ProgramArguments</key>
+    <array>
+        <string>/usr/bin/python3</string>
+        <string>/Users/guan/WorkBuddy/Claw/scripts/wx_rss_auto.py</string>
+    </array>
+    <key>StartInterval</key>
+    <integer>3600</integer>
+    <key>RunAtLoad</key>
+    <true/>
+    <key>StandardOutPath</key>
+    <string>/tmp/wx_rss_auto.log</string>
+    <key>StandardErrorPath</key>
+    <string>/tmp/wx_rss_auto.err</string>
+    <key>WorkingDirectory</key>
+    <string>/Users/guan/WorkBuddy/Claw</string>
+</dict>
+</plist>
