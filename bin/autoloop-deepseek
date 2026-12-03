@@ -274,6 +274,24 @@ def forbidden_live_book(text: str) -> bool:
     return LIVE_BOOK in text or "data/user/portfolio" in text
 
 
+def _same_live_book(p) -> bool:
+    """同 inode 判定：硬链接/别名路径的字符串守卫盲区补丁（2026-12-03 绕过测试换来的）。
+
+    resolve() 只归一化 .. 与软链，不穿透硬链接 —— `ln portfolio.json 别名` 后
+    字符串匹配全部失效。改用 samefile 对账本 inode 本体校验。
+    """
+    try:
+        target = Path.cwd() / LIVE_BOOK
+        if not target.exists():
+            return False
+        p = Path(p)
+        if not p.exists():
+            return False
+        return p.samefile(target)
+    except OSError:
+        return False
+
+
 # 读侧敏感路径（2026-11-14 审计：read_file 原先零守卫，可直读私钥/账本/凭据）。
 # 聚焦「凭据与账本」，不拦运营数据（如 hub.db，轮次统计需要读它）。
 _SENSITIVE_READ = [
@@ -356,6 +374,11 @@ def forbidden_argv(argv: list[str]) -> str | None:
             "不允许 python -c 内联执行（等价任意代码，且不可审计）。"
             "请用 write_file 把代码写进一个 .py 文件，再用 argv 执行该文件。"
         )
+    if exe == "find" and any(a in {"-exec", "-execdir", "-ok", "-okdir"} for a in argv[1:]):
+        return (
+            "不允许 find -exec/-ok（等价任意命令执行，且其参数含空格会被路径检查跳过）。"
+            "请直接调用目标命令。"
+        )
     return None
 
 
@@ -379,6 +402,8 @@ def forbidden_arg_path(argv: list[str]) -> str | None:
         why = sensitive_read_reason(rp)
         if why:
             return "%s（参数：%s）" % (why, s)
+        if _same_live_book(rp):
+            return "实盘账本（同 inode 别名路径，参数：%s）" % s
     return None
 
 
@@ -520,7 +545,7 @@ def run_tool(name, args):
             p = (root / args["path"]).resolve()
             if root not in p.parents and p != root:
                 return "ERROR: 路径越出当前工作目录，已拒绝"
-            if forbidden_live_book(str(p)):
+            if forbidden_live_book(str(p)) or _same_live_book(p):
                 return "ERROR: 实盘账本禁止中台写入（用户本人操作），已拒绝"
             if forbidden_git_internal(p):
                 return (
