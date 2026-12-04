@@ -81,9 +81,14 @@ def main() -> int:
         if DEST.exists():
             DEST.rename(prev)
         tmp.rename(DEST)
-        n = len(list(DEST.iterdir()))
+        # 2026-12-04 第二轮升级：写 lock 指纹，供 ci_install_deps.sh 判断 wheelhouse 是否与
+        # 当前 lock 对应。指纹不一致时 CI 直接走在线安装，不浪费一次注定失败的离线尝试。
+        import hashlib
+        digest = hashlib.sha256(LOCK.read_bytes()).hexdigest()
+        (DEST / ".lock_sha256").write_text(digest + "\n", encoding="utf-8")
+        n = len([f for f in DEST.iterdir() if f.is_file() and f.suffix == ".whl"])
         size = sum(f.stat().st_size for f in DEST.iterdir() if f.is_file()) / 1024 / 1024
-        say(f"OK: wheelhouse 已刷新（{n} 个文件, {size:.0f}MB）")
+        say(f"OK: wheelhouse 已刷新（{n} 个 wheel, {size:.0f}MB, lock_sha256={digest[:12]}…）")
         return 0
     finally:
         if tmp.exists():
