@@ -176,14 +176,17 @@ gh api repos/<owner>/<repo>/actions/runners --jq '.runners[]|"\(.name) \(.status
 
 ## 马厩重打总册（`bin/majiu-archive-index.py`）
 
-马厩归纳分散在三层：台账 `Claw/STALL_LOG.md`、归档区 `~/WorkBuddy/_archive/`、成果档案 `archive/<日期>-conversation/`。
+马厩归纳分散在三层：台账（**各厩** `STALL_LOG.md`：`Claw/` + 会话工作区 + `_workspaces/*/`）、归档区 `~/WorkBuddy/_archive/`、成果档案 `archive/<日期>-conversation/`。
 本脚本把三层汇成一份可直接上传资料库的《马厩归档总册》，**不手工维护**。
+
+2026-12-05 起台账改为**多厩聚合**：此前只读 `Claw/STALL_LOG.md` 一份，实测 4 份台账只读了 1 份（7 条 vs 实际 9 条）。总册台账表新增「厩」列，编号跨厩全局重排；并附**对账行**（档案数 vs 台账条数），差额 >0 时明写「N 份无台账记录，查历史任务请以成果档案为准」——多数工作区收尾并未建台账，台账不能当任务全集用。
 
 ```bash
 python3 bin/majiu-archive-index.py                      # 打印
 python3 bin/majiu-archive-index.py --with-library       # 额外实读资料库「00 对话成果档案」清单
 python3 bin/majiu-archive-index.py --with-library --out 总册.md
-python3 bin/majiu-archive-index.py --check 总册.md      # 0 一致 / 1 过期 / 2 文件不存在
+python3 bin/majiu-archive-index.py --check 总册.md      # 0 一致 / 1 过期 / 2 文件不存在 / 3 无法比对
+python3 bin/majiu-archive-index.py --self-test          # 内置回归 9 项（临时目录，不碰真实数据）
 ```
 
 三条硬约束（都有用例守着）：
@@ -193,6 +196,7 @@ python3 bin/majiu-archive-index.py --check 总册.md      # 0 一致 / 1 过期 
 | 数字全部现算 | 写死会在档案增减后失真（总册曾写 25 份而实际 41 份） |
 | 归档索引读不到 → 显示「未读到索引」 | **不返回 0 项**：那会在总册里造出「0 项 / 0MB」的假事实 |
 | 未加 `--with-library` → 明说「未实读」 | 不静默输出空清单 |
+| 档案 0 份 → 标「未扫到」，不写「无缺口」 | 0 份不等于没有；写「无缺口」是假事实 |
 
 `--with-library` 依赖 WorkBuddy 桌面端的 `space_api.py`，非桌面环境下该节自动降级为「未取」，其余照常生成。
 
