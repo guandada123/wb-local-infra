@@ -591,14 +591,19 @@ class TestMajiuArchiveIndex(unittest.TestCase):
                               env={**os.environ, **(env or {})})
 
     def test_counts_come_from_data(self):
-        """台账 3 行 → 标题必须是 3；本机档案 1 份 → 3 节写 1 份。"""
+        """台账 3 行 → 标题必须是 3；本机档案 1 份 → 3 节写 1 份。
+
+        2026-12-05：标题改为「N 个栏位 / M 份台账」（多厩聚合），故期望串同步更新；
+        断言仍是精确匹配数字，不因格式变化而放宽。
+        """
         with tempfile.TemporaryDirectory() as td:
             home = self._make_home(Path(td), ledger_rows=3)
             r = self._run(home=home)
             self.assertEqual(0, r.returncode, r.stderr)
-            self.assertIn("台账（3 个栏位）", r.stdout)
+            self.assertIn("台账（3 个栏位 / 1 份台账）", r.stdout)
+            self.assertIn("| # | 厩 | 任务名 |", r.stdout, "多厩聚合须标出来源厩")
             self.assertIn("本机原件（1 份）", r.stdout)
-            self.assertNotIn("台账（0 个栏位）", r.stdout)
+            self.assertNotIn("台账（0 个栏位", r.stdout)
 
     def test_archive_index_read_from_file(self):
         """归档索引存在 → 条目数与大小须来自文件（7 项 / 124MB 四舍五入）。"""

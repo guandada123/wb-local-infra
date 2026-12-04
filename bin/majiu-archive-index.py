@@ -77,12 +77,35 @@ def parse_stall_log(path: Path) -> list[list[str]]:
     return rows
 
 
+def find_ledgers(workbuddy: Path) -> list[tuple[str, Path]]:
+    """全部台账：主厩 Claw + 各会话工作区 + _workspaces（排除 _archive/_snapshots）。
+
+    2026-12-05：此前只读 `Claw/STALL_LOG.md` 一份，导致其他工作区收尾的台账
+    永远进不了总册（实测 4 份台账只读了 1 份，7 条 vs 实际 9 条）。
+    """
+    found: list[tuple[str, Path]] = []
+    claw = workbuddy / "Claw" / "STALL_LOG.md"
+    if claw.exists():
+        found.append(("Claw", claw))
+    # 主厩已在上面单独登记，这里跳过它，也跳过归档区与快照区
+    skip = {"Claw", "_archive", "_snapshots", "wb-local-infra"}
+    for p in sorted(workbuddy.glob("*/STALL_LOG.md")):
+        if p.parent.name not in skip:
+            found.append((p.parent.name, p))
+    for p in sorted(workbuddy.glob("_workspaces/*/STALL_LOG.md")):
+        found.append((f"_workspaces/{p.parent.name}", p))
+    return found
+
+
 def find_local_archives(workbuddy: Path) -> list[tuple[str, str]]:
     """本机成果档案：Claw/.workbuddy/archive 与 <workbuddy>/2026-*/archive 两处。"""
     found = []
     roots = [
         (workbuddy / "Claw" / ".workbuddy" / "archive", "*-conversation"),
         (workbuddy, "2026-*/archive/*-conversation"),
+        # 2026-12-05 补：_workspaces 下的工作区同样有归档（实测漏了 system-maintenance 1 份）。
+        # 注意不扫 _archive/**：那里是已归档栏位本体，含同内容重复副本（md5 相同）。
+        (workbuddy / "_workspaces", "*/archive/*-conversation"),
     ]
     for base, pattern in roots:
         if not base.exists():
@@ -150,8 +173,12 @@ def library_docs() -> tuple[list[str], str]:
 
 def build(workbuddy: Path, with_library: bool) -> tuple[str, str]:
     """生成总册正文。返回 (正文, 云端实读错误说明为空即成功)。"""
-    claw = workbuddy / "Claw"
-    ledger = parse_stall_log(claw / "STALL_LOG.md")
+    ledger_src = find_ledgers(workbuddy)
+    parsed = [(name, parse_stall_log(path)) for name, path in ledger_src]
+    # 编号全局重排：多厩各自的 #1 不能并列出现在同一张表里
+    flat = [(name, row) for name, rows in parsed for row in rows]
+    ledger = [[str(i), name, *row[1:6]] for i, (name, row) in enumerate(flat, 1)]
+    empty_ledgers = [name for name, rows in parsed if not rows]
     local = find_local_archives(workbuddy)
     arc = archive_summary(workbuddy)
     cloud, cloud_err = library_docs() if with_library else ([], "未启用 --with-library")
@@ -163,18 +190,37 @@ def build(workbuddy: Path, with_library: bool) -> tuple[str, str]:
         f"> 生成模式：{mode}（`--check` 按此行选择重建口径）",
         "> 马厩（工作空间治理）把归纳分三层存放，本册是资料库侧的汇总入口。", "",
         "| 层 | 内容 | 位置 |", "|---|---|---|",
-        "| ① 台账 | 任务生命周期：出栏日期、产物落点、失败模式 | `Claw/STALL_LOG.md`（本机）+ 资料库 `马厩台账_STALL_LOG` |",
+        "| ① 台账 | 任务生命周期：出栏日期、产物落点、失败模式 | 各厩 `STALL_LOG.md`（Claw + 会话工作区 + `_workspaces`）+ 资料库 `马厩台账_STALL_LOG` |",
         "| ② 归档区 | 被归档的栏位本体与历史文件 | `Claw/_archive/`、`~/WorkBuddy/_archive/` |",
         "| ③ 成果档案 | 每次收尾的产出 / 结论 / 资产索引 / 遗留 | 本机 `archive/<日期>-conversation/` + 资料库「00 对话成果档案」 |",
         "",
-        f"## 一、台账（{len(ledger)} 个栏位）", "",
+        f"## 一、台账（{len(ledger)} 个栏位 / {len(parsed)} 份台账）", "",
     ]
     if ledger:
-        out += ["| # | 名称 | kind | 状态 | 开始 | 结束 |", "|---|---|---|---|---|---|"]
+        out += ["| # | 厩 | 任务名 | kind | 状态 | 开始 | 结束 |", "|---|---|---|---|---|---|---|"]
         out += ["| " + " | ".join(r) + " |" for r in ledger]
-        out += ["", "> 产物位置与失败模式原文见台账末两列。"]
+        out += ["", "> 产物位置与失败模式原文见各厩台账末两列。"]
+        # 对账：让缺口可见，而不是假装登记完整
+        files_total = len(cloud) if cloud else len(local)
+        files_src = "云端" if cloud else "本机"
+        gap = files_total - len(ledger)
+        if files_total == 0:
+            # 0 份不等于「没有」——可能只是没扫到。按本脚本「不显示假事实」的一贯原则如实标注。
+            out += [f"> 对账：档案 0 份（{files_src}口径，未扫到），无法与台账 {len(ledger)} 条对账"]
+        else:
+            note = f"> 对账：成果档案 {files_total} 份（{files_src}口径）vs 台账 {len(ledger)} 条"
+            if gap > 0:
+                note += (f"，**差额 {gap} 份无台账记录** —— 多数工作区收尾未建台账，"
+                         "**查历史任务请以成果档案为准**，台账只反映已登记的生命周期")
+            elif gap == 0:
+                note += "，两数一致"
+            else:
+                note += f"，台账比档案多 {-gap} 条（可能档案未落本机或未上传）"
+            out += [note]
+        if empty_ledgers:
+            out += [f"> 空台账 {len(empty_ledgers)} 份（建了但无栏位）：" + "、".join(empty_ledgers)]
     else:
-        out += ["台账未读到（`Claw/STALL_LOG.md` 不存在或无「栏位记录」表）。"]
+        out += ["台账未读到（各厩 `STALL_LOG.md` 均不存在或无「栏位记录」表）。"]
 
     out += ["", f"## 二、成果档案（资料库「00 对话成果档案」）", ""]
     if cloud:
@@ -212,7 +258,7 @@ def build(workbuddy: Path, with_library: bool) -> tuple[str, str]:
 
     out += ["", "## 六、怎么用", "",
             "1. **要看某次做成了什么** → 资料库按日期找 `对话成果档案_YYYYMMDD_*`；",
-            "2. **要看任务全貌与踩过的坑** → `马厩台账_STALL_LOG`；",
+            "2. **要看任务状态与各次收尾的失败模式** → `马厩台账_STALL_LOG`（各厩台账的聚合视图）；",
             "3. **要找某次归档的文件** → `~/WorkBuddy/_archive/INDEX.md`；",
             "4. **新收尾后** → 本机写完 `archive/<日期>-conversation/` → 上传资料库 → 重跑本脚本更新总册。", "",
             "## 七、一句话", "",
@@ -231,32 +277,115 @@ def normalize(text: str) -> str:
     return "\n".join(l for l in text.splitlines() if "本册由" not in l).strip()
 
 
+def check_file(p: Path, workbuddy: Path) -> tuple[int, str]:
+    """比对既有总册与当前重建结果。返回 (rc, 说明)。
+
+    rc：0 一致 ｜ 1 过期 ｜ 2 文件不存在 ｜ 3 无法比对
+    抽成函数是为了让 --self-test 直接覆盖这四态（2026-12-05）。
+    """
+    if not p.exists():
+        return 2, f"无法比对：{p} 不存在"
+    old = p.read_text(encoding="utf-8")
+    # 按文件声明的模式重建，否则 --with-library 生成的总册永远被判过期（假红）
+    with_lib = detect_mode(old) == MODE_LIB
+    text, cloud_err = build(workbuddy, with_lib)
+    if with_lib and cloud_err:
+        # 读不到云端清单 ≠ 总册过期：这是「比对没做成」，必须与 1 区分开
+        return 3, f"无法比对：{p} 声明了资料库实读，但本次未读到（{cloud_err}）"
+    if normalize(old) == normalize(text):
+        return 0, f"总册最新：{p}"
+    return 1, f"总册已过期：{p} 与当前台账/档案不一致 —— 重跑本脚本并加 --out {p}"
+
+
+def self_test() -> int:
+    """自带回归：多厩聚合、_archive 排除、四态判据、对账三分支。
+
+    全部在临时目录内构造，不读写真实台账与总册（防「自校验套件写它校验的资产」）。
+    """
+    import tempfile
+
+    checks: list[tuple[str, bool, str]] = []
+
+    def ck(name: str, cond: bool, detail: str = "") -> None:
+        checks.append((name, bool(cond), detail))
+
+    ledger_body = (
+        "# STALL_LOG\n\n## 栏位记录\n\n"
+        "| # | 任务名(=文件夹) | kind | 状态 | 开始 | 结束 | 产出位置 | 失败模式/备注 |\n"
+        "|---|---|---|---|---|---|---|---|\n"
+        "| 1 | {name} | task | 出栏 | 2026-01-01 | 2026-01-02 | /x | 无 |\n"
+    )
+    with tempfile.TemporaryDirectory() as td:
+        root = Path(td)
+        for rel, name in (("Claw/STALL_LOG.md", "甲"), ("ws-a/STALL_LOG.md", "乙"),
+                          ("_workspaces/ws-b/STALL_LOG.md", "丙"),
+                          ("_archive/old/STALL_LOG.md", "不该出现")):
+            p = root / rel
+            p.parent.mkdir(parents=True, exist_ok=True)
+            p.write_text(ledger_body.format(name=name), encoding="utf-8")
+
+        text, _ = build(root, False)
+        ck("聚合三厩台账", text.count("| 1 | ") + text.count("| 2 | ") + text.count("| 3 | ") >= 3,
+           f"台账节选异常")
+        ck("聚合识别 3 份台账", "3 份台账" in text, text.splitlines()[11] if len(text.splitlines()) > 11 else "")
+        ck("排除 _archive 干扰项", "不该出现" not in text, "归档区台账被误收")
+        ck("空档案不判缺口", "未扫到" in text, "0 份档案时应标「未扫到」而非「无缺口」")
+
+        # 四态
+        f = root / "总册.md"
+        rc, msg = check_file(f, root)
+        ck("态2 文件不存在 → 2", rc == 2, f"{rc} {msg}")
+        f.write_text(text, encoding="utf-8")
+        rc, msg = check_file(f, root)
+        ck("态0 一致 → 0", rc == 0, f"{rc} {msg}")
+        (root / "ws-a" / "STALL_LOG.md").write_text(
+            ledger_body.format(name="乙改") + "| 2 | 新增 | task | 在厩 | 2026-02-01 | — | /y | 无 |\n",
+            encoding="utf-8")
+        rc, msg = check_file(f, root)
+        ck("态1 台账变动 → 1", rc == 1, f"{rc} {msg}")
+        f.write_text(text.replace(MODE_LOCAL, MODE_LIB), encoding="utf-8")
+        old_stub = os.environ.get("MAJIU_LIB_DOCS_FILE")
+        os.environ["MAJIU_LIB_DOCS_FILE"] = str(root / "no-such.json")
+        try:
+            rc, msg = check_file(f, root)
+            ck("态3 云端不可读 → 3", rc == 3, f"{rc} {msg}")
+        finally:
+            if old_stub is None:
+                os.environ.pop("MAJIU_LIB_DOCS_FILE", None)
+            else:
+                os.environ["MAJIU_LIB_DOCS_FILE"] = old_stub
+
+        # 对账三分支
+        arc = root / "Claw" / ".workbuddy" / "archive" / "2026-01-01-conversation"
+        arc.mkdir(parents=True, exist_ok=True)
+        (arc / "成果档案.md").write_text("# 甲档案\n", encoding="utf-8")
+        text2, _ = build(root, False)
+        ck("对账·台账多于档案有提示", "台账比档案多" in text2, "gap<0 分支未生效")
+
+    passed = sum(1 for _, ok, _ in checks if ok)
+    for name, ok, detail in checks:
+        print(f"{'PASS' if ok else 'FAIL'}  {name}" + (f"  [{detail}]" if detail and not ok else ""))
+    print(f"\n{passed}/{len(checks)} 通过")
+    return 0 if passed == len(checks) else 1
+
+
 def main() -> int:
     ap = argparse.ArgumentParser(description="生成马厩归档总册")
     ap.add_argument("--workbuddy-home", default=str(HOME / "WorkBuddy"))
     ap.add_argument("--out", help="写入该路径")
     ap.add_argument("--check", metavar="PATH", help="与既有文件比对：0 一致 / 1 过期 / 2 不存在 / 3 无法比对")
     ap.add_argument("--with-library", action="store_true", help="实读资料库「00 对话成果档案」清单")
+    ap.add_argument("--self-test", dest="self_test", action="store_true",
+                    help="内置回归：多厩聚合 / _archive 排除 / 四态判据 / 对账三分支（临时目录，不碰真实数据）")
     a = ap.parse_args()
 
+    if a.self_test:
+        return self_test()
+
     if a.check:
-        p = Path(a.check)
-        if not p.exists():
-            print(f"无法比对：{p} 不存在")
-            return 2
-        old = p.read_text(encoding="utf-8")
-        # 按文件声明的模式重建，否则 --with-library 生成的总册永远被判过期（假红）
-        with_lib = detect_mode(old) == MODE_LIB
-        text, cloud_err = build(Path(a.workbuddy_home), with_lib)
-        if with_lib and cloud_err:
-            # 读不到云端清单 ≠ 总册过期：这是"比对没做成"，必须与 1 区分开
-            print(f"无法比对：{p} 声明了资料库实读，但本次未读到（{cloud_err}）")
-            return 3
-        if normalize(old) == normalize(text):
-            print(f"总册最新：{p}")
-            return 0
-        print(f"总册已过期：{p} 与当前台账/档案不一致 —— 重跑本脚本并加 --out {p}")
-        return 1
+        rc, msg = check_file(Path(a.check), Path(a.workbuddy_home))
+        print(msg)
+        return rc
 
     text, _ = build(Path(a.workbuddy_home), a.with_library)
     if a.out:

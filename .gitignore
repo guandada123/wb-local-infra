@@ -4,3 +4,7 @@ __pycache__/
 # WorkBuddy 运行时产物（automation 记忆等）；本仓不纳管
 .workbuddy/
 .tmp_t045/
+
+# 改前备份（先复制→验证→再改 的留痕）。不入库：旧版已在 git 历史里。
+# 2026-12-05：备份曾直接放 bin/，被 test_all_bin_files_deployed_verbatim 判为「未部署」而红。
+.backups/
