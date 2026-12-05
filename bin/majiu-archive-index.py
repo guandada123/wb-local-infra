@@ -203,22 +203,34 @@ def build(workbuddy: Path, with_library: bool) -> tuple[str, str]:
         # 对账：让缺口可见，而不是假装登记完整
         files_total = len(cloud) if cloud else len(local)
         files_src = "云端" if cloud else "本机"
-        gap = files_total - len(ledger)
         if files_total == 0:
             # 0 份不等于「没有」——可能只是没扫到。按本脚本「不显示假事实」的一贯原则如实标注。
             out += [f"> 对账：档案 0 份（{files_src}口径，未扫到），无法与台账 {len(ledger)} 条对账"]
         else:
-            note = f"> 对账：成果档案 {files_total} 份（{files_src}口径）vs 台账 {len(ledger)} 条"
-            if gap > 0:
-                note += (f"，**差额 {gap} 份无台账记录** —— 多数工作区收尾未建台账，"
-                         "**查历史任务请以成果档案为准**，台账只反映已登记的生命周期")
-            elif gap == 0:
-                note += "，两数一致"
-            else:
-                note += f"，台账比档案多 {-gap} 条（可能档案未落本机或未上传）"
-            out += [note]
+            # 2026-12-05 修正：初版写「差额 N 份无台账记录」，暗示「该记没记」。
+            # 实测二者本就不同源：有台账而无档案（产出即代码，如记忆工具链收口）、
+            # 有档案而无台账（自动化产出或不走初始化的厩）都属正常，数量不可互相推导。
+            ledger_dates = [x for r in ledger for x in (r[4], r[6]) if x and x.startswith("20")]
+            file_dates = [k[:10] for k, _ in local if k[:4].isdigit()]
+
+            def span(ds: list[str]) -> str:
+                ds = sorted(set(ds))
+                return f"{ds[0]}→{ds[-1]}" if ds else "无"
+
+            out += [
+                f"> 对账：成果档案 {files_total} 份（{files_src}口径，覆盖 {span(file_dates or [k[:10] for k in cloud])}）"
+                f" vs 台账 {len(ledger)} 条（覆盖 {span(ledger_dates)}）。",
+                "> 二者**不同源、不可互相推导**：台账记「任务生命周期与状态」，档案记「每次收尾的产出」。"
+                "有台账无档案（产出即代码）、有档案无台账（自动化产出或不走初始化的厩）都属正常。",
+                "> 查历史**产出**看第二、三节；查任务**状态与失败模式**看本节。",
+            ]
         if empty_ledgers:
-            out += [f"> 空台账 {len(empty_ledgers)} 份（建了但无栏位）：" + "、".join(empty_ledgers)]
+            # 2026-12-05 实测：这两份「空台账」各自都有 1 份归档，属「有产出未记账」而非空厩。
+            with_out = [n for n in empty_ledgers
+                        if any((workbuddy / n / "archive").glob("*-conversation"))]
+            tail = (f"；其中 {len(with_out)} 份有归档产出，属「有产出未记账」" if with_out else "")
+            out += [f"> 空台账 {len(empty_ledgers)} 份（建了但无栏位）："
+                    + "、".join(empty_ledgers) + tail]
     else:
         out += ["台账未读到（各厩 `STALL_LOG.md` 均不存在或无「栏位记录」表）。"]
 
@@ -454,7 +466,8 @@ def self_test() -> int:
         arc.mkdir(parents=True, exist_ok=True)
         (arc / "成果档案.md").write_text("# 甲档案\n", encoding="utf-8")
         text2, _ = build(root, False)
-        ck("对账·台账多于档案有提示", "台账比档案多" in text2, "gap<0 分支未生效")
+        ck("对账·点明两清单不同源", "不可互相推导" in text2, "对账行应说明台账与档案不同源")
+        ck("对账·给出双方时间跨度", text2.count("覆盖 ") >= 2, "应分别给出档案与台账的时间跨度")
 
         # 指纹与比对：纯函数，不依赖网络；专门覆盖「导出格式差异不应误判为漂移」
         fp_a = fingerprint("## 一、台账（9 个栏位 / 5 份台账）\n\n| # | 厩 | 任务名 |\n\n实读 **65 份**：")
