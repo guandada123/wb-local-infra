@@ -167,11 +167,15 @@ def library_docs() -> tuple[list[str], str]:
         r = subprocess.run(cmd, capture_output=True, text=True, timeout=60)
     except (subprocess.TimeoutExpired, OSError) as exc:
         return [], f"调用失败: {type(exc).__name__}"
-    try:
-        data = json.loads(r.stdout)["data"]["nodes"]
-    except (json.JSONDecodeError, KeyError):
-        return [], "返回不可解析（可能未登录或网络不可达）"
-    return sorted(n["title"] for n in data if n.get("kind") == "doc"), ""
+    # 2026-12-05：改用统一的 parse_space_response，让带 code 的业务错误原样透出。
+    # 此前这里是 json.loads(...)["data"]["nodes"]，遇到 {"error": "code=..."} 只会抛 KeyError，
+    # 被笼统报成「返回不可解析」——行为不错（不静默当空），但真因被掩盖。
+    data, err = parse_space_response(r.stdout)
+    if err:
+        return [], err
+    if data is None or "nodes" not in data:
+        return [], "list-nodes 未返回 nodes 字段（可能未登录或空间不可达）"
+    return sorted(n["title"] for n in data["nodes"] if n.get("kind") == "doc"), ""
 
 
 def build(workbuddy: Path, with_library: bool) -> tuple[str, str]:
