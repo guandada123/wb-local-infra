@@ -277,6 +277,100 @@ def normalize(text: str) -> str:
     return "\n".join(l for l in text.splitlines() if "本册由" not in l).strip()
 
 
+def fingerprint(text: str) -> dict[str, object]:
+    """从总册正文提取「漂移指纹」——只取结构化事实，抗导出格式差异。
+
+    为什么不能全文比对（2026-12-05 实测）：云端 doc 导出为 markdown 后，
+    标题会重复一次、表格分隔符从 `|---|` 变 `| --- |`、下划线被转义成 `\\_`。
+    字节比对会把这些格式差异全部误判成「内容过期」，从而永远假红。
+
+    指纹三项都来自正文现算，不做任何写死：
+      台账栏位数  取「## 一、台账（N 个栏位」，反映聚合了多少条
+      档案份数    取「实读 **N 份**」，反映云端那一侧的档案总数
+      有厩列      反映总册是否已是多厩聚合版式
+    """
+    m = re.search(r"## 一、台账（(\d+) 个栏位", text)
+    d = re.search(r"实读\s*\*\*(\d+)\s*份\*\*", text)
+    return {
+        "台账栏位数": int(m.group(1)) if m else None,
+        "档案份数": int(d.group(1)) if d else None,
+        "有厩列": bool(re.search(r"\|\s*厩\s*\|", text)),
+    }
+
+
+def compare_fingerprints(local_fp: dict[str, object],
+                         cloud_fp: dict[str, object]) -> list[str]:
+    """返回差异说明列表；空列表 = 一致。"""
+    diffs: list[str] = []
+    for key in ("台账栏位数", "档案份数", "有厩列"):
+        a, b = local_fp.get(key), cloud_fp.get(key)
+        if a != b:
+            diffs.append(f"{key}: 本机 {a} ≠ 云端 {b}")
+    return diffs
+
+
+def cloud_fingerprint(timeout_s: int = 120) -> tuple[dict[str, object] | None, str]:
+    """只读拉取云端《马厩归档总册》并提指纹。返回 (指纹, 错误说明)。
+
+    不改云端任何内容：export-node 只导出。签名下载链接含凭据，**不落日志、不回显**。
+    """
+    import time as _time
+    import urllib.request
+
+    if not Path(LIB_SKILL).exists():
+        return None, "未找到资料库脚本（非 WorkBuddy 桌面端环境）"
+    py = HOME / ".workbuddy/binaries/python/envs/default/bin/python"
+    exe = str(py) if py.exists() else sys.executable
+
+    def call(api: str, *args: str) -> tuple[dict | None, str]:
+        cmd = [exe, LIB_SKILL, api, *args]
+        try:
+            r = subprocess.run(cmd, capture_output=True, text=True, timeout=60)
+        except (subprocess.TimeoutExpired, OSError) as exc:
+            return None, f"调用 {api} 失败: {type(exc).__name__}"
+        try:
+            return json.loads(r.stdout).get("data"), ""
+        except json.JSONDecodeError:
+            return None, f"{api} 返回不可解析（可能未登录或网络不可达）"
+
+    nodes, err = call("space.workspace.list-nodes", "--space-id", LIB_SPACE,
+                      "--parent-node-id", LIB_FOLDER, "--limit", "200")
+    if err:
+        return None, err
+    node_id = next((n["id"] for n in (nodes or {}).get("nodes", [])
+                    if n.get("title") == "马厩归档总册"), "")
+    if not node_id:
+        return None, "云端「00 对话成果档案」里未找到《马厩归档总册》"
+
+    exp, err = call("space.manage.export-node", "--node-id", node_id, "--kind", "doc")
+    if err:
+        return None, err
+    task = (exp or {}).get("taskId", "")
+    if not task:
+        return None, "export-node 未返回 taskId"
+
+    deadline = _time.time() + timeout_s
+    while _time.time() < deadline:
+        prog, err = call("space.manage.query-export-progress", "--task-id", task)
+        if err:
+            return None, err
+        status = (prog or {}).get("status")
+        if status == "done":
+            url = (prog or {}).get("cosUrl", "")
+            if not url:
+                return None, "导出完成但无下载地址"
+            try:
+                with urllib.request.urlopen(url, timeout=60) as resp:
+                    text = resp.read().decode("utf-8", errors="ignore")
+            except (OSError, ValueError) as exc:
+                return None, f"下载导出件失败: {type(exc).__name__}"
+            return fingerprint(text), ""
+        if status in ("failed", "error"):
+            return None, f"云端导出失败（status={status}）"
+        _time.sleep(2)
+    return None, f"导出超时（{timeout_s}s 内未完成）"
+
+
 def check_file(p: Path, workbuddy: Path) -> tuple[int, str]:
     """比对既有总册与当前重建结果。返回 (rc, 说明)。
 
@@ -362,6 +456,20 @@ def self_test() -> int:
         text2, _ = build(root, False)
         ck("对账·台账多于档案有提示", "台账比档案多" in text2, "gap<0 分支未生效")
 
+        # 指纹与比对：纯函数，不依赖网络；专门覆盖「导出格式差异不应误判为漂移」
+        fp_a = fingerprint("## 一、台账（9 个栏位 / 5 份台账）\n\n| # | 厩 | 任务名 |\n\n实读 **65 份**：")
+        ck("指纹·提取栏位数", fp_a["台账栏位数"] == 9, str(fp_a))
+        ck("指纹·提取档案份数", fp_a["档案份数"] == 65, str(fp_a))
+        ck("指纹·识别厩列", fp_a["有厩列"] is True, str(fp_a))
+        messy = ("# 马厩归档总册\n\n# 马厩归档总册\n\n## 一、台账（7 个栏位）\n\n"
+                 "| --- | --- | --- |\n| 1 | 清理\\_x\\_20260921 |\n\n实读 **61 份**：")
+        fp_b = fingerprint(messy)
+        ck("指纹·抗导出格式差异",
+           fp_b["台账栏位数"] == 7 and fp_b["档案份数"] == 61 and fp_b["有厩列"] is False, str(fp_b))
+        ck("比对·能判漂移", len(compare_fingerprints(fp_a, fp_b)) == 3,
+           str(compare_fingerprints(fp_a, fp_b)))
+        ck("比对·同指纹无差异", compare_fingerprints(fp_a, dict(fp_a)) == [], "同指纹不应报差异")
+
     passed = sum(1 for _, ok, _ in checks if ok)
     for name, ok, detail in checks:
         print(f"{'PASS' if ok else 'FAIL'}  {name}" + (f"  [{detail}]" if detail and not ok else ""))
@@ -377,10 +485,36 @@ def main() -> int:
     ap.add_argument("--with-library", action="store_true", help="实读资料库「00 对话成果档案」清单")
     ap.add_argument("--self-test", dest="self_test", action="store_true",
                     help="内置回归：多厩聚合 / _archive 排除 / 四态判据 / 对账三分支（临时目录，不碰真实数据）")
+    ap.add_argument("--check-cloud", dest="check_cloud", action="store_true",
+                    help="只读比对云端总册与本机的漂移指纹（0 一致 / 1 漂移 / 3 取不到）；不写云端")
     a = ap.parse_args()
 
     if a.self_test:
         return self_test()
+
+    if a.check_cloud:
+        local_path = Path(a.workbuddy_home) / "马厩归档总册.md"
+        if a.out:
+            local_path = Path(a.out)
+        if not local_path.exists():
+            print(f"本机总册不存在：{local_path}")
+            return 2
+        local_fp = fingerprint(local_path.read_text(encoding="utf-8"))
+        cloud_fp, cloud_err = cloud_fingerprint()
+        if cloud_err:
+            print(f"无法比对云端：{cloud_err}")
+            return 3
+        diffs = compare_fingerprints(local_fp, cloud_fp)
+        if not diffs:
+            print(f"云端与本地一致：{cloud_fp}")
+            return 0
+        print("云端与本地不一致（漂移）：")
+        for d in diffs:
+            print(f"  - {d}")
+        print(f"本机指纹：{local_fp}")
+        print(f"云端指纹：{cloud_fp}")
+        print("修法：重生成总册后按 archive-conversation SKILL §4 上传覆盖云端《马厩归档总册》")
+        return 1
 
     if a.check:
         rc, msg = check_file(Path(a.check), Path(a.workbuddy_home))

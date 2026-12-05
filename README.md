@@ -186,8 +186,21 @@ python3 bin/majiu-archive-index.py                      # 打印
 python3 bin/majiu-archive-index.py --with-library       # 额外实读资料库「00 对话成果档案」清单
 python3 bin/majiu-archive-index.py --with-library --out 总册.md
 python3 bin/majiu-archive-index.py --check 总册.md      # 0 一致 / 1 过期 / 2 文件不存在 / 3 无法比对
-python3 bin/majiu-archive-index.py --self-test          # 内置回归 9 项（临时目录，不碰真实数据）
+python3 bin/majiu-archive-index.py --check-cloud        # 只读比对云端总册：0 一致 / 1 漂移 / 2 本机无总册 / 3 取不到
+python3 bin/majiu-archive-index.py --self-test          # 内置回归 15 项（临时目录，不碰真实数据）
 ```
+
+### 云端漂移检测（`--check-cloud`，2026-12-05）
+
+`--check` 只校验**本机**总册与源数据是否一致，管不到「云端那份是不是旧版」。本机 `--check` 通过、云端仍是三个月前的版本，是 2026-11 以来长期存在的静默缺口。
+
+`--check-cloud` 补这一环：只读导出云端《马厩归档总册》→ 提取**结构化指纹**（台账栏位数 / 档案份数 / 是否含厩列）→ 与本机比对。
+
+**为什么不比全文**：云端 doc 导出 markdown 后会系统性变形 —— 标题重复一次、表格分隔符 `|---|` 变 `| --- |`、下划线转义成 `\_`。字节比对会把这些格式差异全判成「过期」，成为永远假红的闸门。指纹只取正文现算的数字与列名，抗这类差异。
+
+实测（2026-12-05）：云端 7 栏位 / 61 份 / 无厩列，本机 9 / 65 / 有厩列，三项全不同，2 秒报出。
+
+**不做自动覆盖**：`space.importer.create-doc` 只能新建（同名会产生重复副本），`space.workspace.submit-doc-edit` 需要 `ReviewAction` 结构而该结构未文档化。为「省一次手动上传」去猜写接口，风险大于收益。覆盖仍按 `archive-conversation` SKILL §4 手工上传；本命令只负责让漂移**可见**。
 
 三条硬约束（都有用例守着）：
 
