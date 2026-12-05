@@ -292,6 +292,31 @@ def normalize(text: str) -> str:
     return "\n".join(l for l in text.splitlines() if "本册由" not in l).strip()
 
 
+def parse_space_response(stdout: str) -> tuple[dict | None, str]:
+    """解析 space_api.py 的 stdout，返回 (data, 错误说明)。
+
+    2026-12-05 实测确认的缺陷根因：资料库 API 用 **HTTP 200 + {"error": "code=19901; msg=..."}**
+    表达业务失败。早期实现只取 `.get("data")`，于是「合法 JSON 但没有 data」时返回 `(None, "")`，
+    调用方误判为「成功但无数据」。两条受影响路径：
+      · `cloud_nodes()` 静默返回空列表 → `publish_cloud()` 的 `if err` 守卫失效
+        → 继续 create-doc 且不移动旧版 → **云端出现两份同名总册**
+        （正是 11-25「同名新建造重复」的复现路径）
+      · `cloud_fingerprint()` 把「清单读取失败」误报成「云端未找到《马厩归档总册》」，掩盖真因
+
+    所以 error 字段必须优先判为失败。`data` 显式为 null 且无 error 时仍返回 `(None, "")`，
+    由调用方按自己的语义判断「空结果是否合法」。
+    """
+    try:
+        j = json.loads(stdout)
+    except json.JSONDecodeError:
+        return None, "返回不可解析（可能未登录或网络不可达）"
+    if not isinstance(j, dict):
+        return None, "返回不是 JSON 对象"
+    if "error" in j:
+        return None, str(j["error"])[:160]
+    return j.get("data"), ""
+
+
 def space_call(api: str, *args: str,
                stdin_payload: dict[str, object] | None = None) -> tuple[dict | None, str]:
     """调用资料库 API，返回 (data, 错误说明)。错误统一成一句话，便于上层组装提示。"""
@@ -305,20 +330,24 @@ def space_call(api: str, *args: str,
                            input=json.dumps(stdin_payload) if stdin_payload is not None else None)
     except (subprocess.TimeoutExpired, OSError) as exc:
         return None, f"调用 {api} 失败: {type(exc).__name__}"
-    try:
-        return json.loads(r.stdout).get("data"), ""
-    except json.JSONDecodeError:
+    data, err = parse_space_response(r.stdout)
+    if err:
         detail = (r.stderr or "").strip()[:120]
-        return None, f"{api} 返回不可解析（可能未登录或网络不可达）{('：' + detail) if detail else ''}"
+        # 非 JSON 时 stderr 常有线索（未登录、网络）；业务错误本身已足够清楚
+        return None, f"{api} {err}" + (f"：{detail}" if detail and "不可解析" in err else "")
+    return data, ""
 
 
 def cloud_nodes() -> tuple[list[dict], str]:
-    """列出「00 对话成果档案」下的节点。"""
+    """列出「00 对话成果档案」下的节点。读取失败必须返回非空错误，不可静默当空列表。"""
     data, err = space_call("space.workspace.list-nodes", "--space-id", LIB_SPACE,
                            "--parent-node-id", LIB_FOLDER, "--limit", "200")
     if err:
         return [], err
-    return (data or {}).get("nodes", []), ""
+    if data is None:
+        # 双保险：即便 API 返回了合法 JSON 但无 data，也不能当成「云端没有节点」
+        return [], "list-nodes 未返回 data（可能未登录或空间不可达）"
+    return data.get("nodes", []), ""
 
 
 def publish_cloud(workbuddy: Path) -> tuple[int, str]:
@@ -535,6 +564,18 @@ def self_test() -> int:
         ck("比对·能判漂移", len(compare_fingerprints(fp_a, fp_b)) == 3,
            str(compare_fingerprints(fp_a, fp_b)))
         ck("比对·同指纹无差异", compare_fingerprints(fp_a, dict(fp_a)) == [], "同指纹不应报差异")
+
+        # 回归（2026-12-05 实测缺陷）：API 用 HTTP 200 + {"error": ...} 表达业务失败，
+        # 早期只取 .get("data") 会把「读取失败」吞成 (None, "")，使 publish 守卫失效、诊断误导
+        d, e = parse_space_response('{"error":"code=19901; msg=文档正在导出，请稍后再试"}')
+        ck("解析·error 必须当失败", d is None and "19901" in e, f"{d!r} {e!r}")
+        d, e = parse_space_response('{"data":{"nodes":[]}}')
+        ck("解析·正常取 data", d == {"nodes": []} and e == "", f"{d!r} {e!r}")
+        d, e = parse_space_response('not json at all')
+        ck("解析·非 JSON 报错", d is None and e != "", f"{d!r} {e!r}")
+        d, e = parse_space_response('{"data":null}')
+        ck("解析·data 为 null 无 error 不算失败", d is None and e == "",
+           "空结果应由调用方判断，不在此层报错")
 
     passed = sum(1 for _, ok, _ in checks if ok)
     for name, ok, detail in checks:
