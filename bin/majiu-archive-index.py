@@ -37,6 +37,9 @@ HOME = Path.home()
 # 资料库「00 对话成果档案」（2026-11-22 实读确认：space/d/{id} 的父空间即此 space）
 LIB_SPACE = "YHKOkiUC0ilqsTpMOwxtYw"
 LIB_FOLDER = "NO8kdWuj4SS5PizPfbZEjh"
+# 「99 临时与测试」——隔离区。资料库没有删除接口，移入这里即可下线且随时可移回。
+# 2026-12-05 发布新版总册时，旧版会被移到这里当版本历史。
+LIB_QUARANTINE = "ogcKsWpBNRdCxFfe5VSjlX"
 LIB_SKILL = (
     "/Applications/WorkBuddy.app/Contents/Resources/app.asar.unpacked/resources/"
     "plugins/workbuddy-builtin/skills/library/space_api.py"
@@ -289,6 +292,74 @@ def normalize(text: str) -> str:
     return "\n".join(l for l in text.splitlines() if "本册由" not in l).strip()
 
 
+def space_call(api: str, *args: str,
+               stdin_payload: dict[str, object] | None = None) -> tuple[dict | None, str]:
+    """调用资料库 API，返回 (data, 错误说明)。错误统一成一句话，便于上层组装提示。"""
+    if not Path(LIB_SKILL).exists():
+        return None, "未找到资料库脚本（非 WorkBuddy 桌面端环境）"
+    py = HOME / ".workbuddy/binaries/python/envs/default/bin/python"
+    exe = str(py) if py.exists() else sys.executable
+    cmd = [exe, LIB_SKILL, api, *args]
+    try:
+        r = subprocess.run(cmd, capture_output=True, text=True, timeout=120,
+                           input=json.dumps(stdin_payload) if stdin_payload is not None else None)
+    except (subprocess.TimeoutExpired, OSError) as exc:
+        return None, f"调用 {api} 失败: {type(exc).__name__}"
+    try:
+        return json.loads(r.stdout).get("data"), ""
+    except json.JSONDecodeError:
+        detail = (r.stderr or "").strip()[:120]
+        return None, f"{api} 返回不可解析（可能未登录或网络不可达）{('：' + detail) if detail else ''}"
+
+
+def cloud_nodes() -> tuple[list[dict], str]:
+    """列出「00 对话成果档案」下的节点。"""
+    data, err = space_call("space.workspace.list-nodes", "--space-id", LIB_SPACE,
+                           "--parent-node-id", LIB_FOLDER, "--limit", "200")
+    if err:
+        return [], err
+    return (data or {}).get("nodes", []), ""
+
+
+def publish_cloud(workbuddy: Path) -> tuple[int, str]:
+    """把本机总册发布到云端：新建同名 → 旧版移入隔离区 → 返回新 node id。
+
+    2026-12-05 实测走通的路径。为什么不是原地改：云端总册 732 个块，
+    submit-doc-edit 要逐块生成 Mark diff，不现实且易残缺；create+move 只有 2 步。
+    可逆：旧版只是被移入「99 临时与测试」，随时可移回。
+    """
+    local = workbuddy / "马厩归档总册.md"
+    if not local.exists():
+        return 2, f"本机总册不存在：{local}"
+    md = local.read_text(encoding="utf-8")
+
+    nodes, err = cloud_nodes()
+    if err:
+        return 3, f"读取云端清单失败：{err}"
+    olds = [n["id"] for n in nodes if n.get("title") == "马厩归档总册"]
+
+    data, err = space_call("space.importer.create-doc", "--stdin",
+                           "--space-id", LIB_SPACE, "--parent-id", LIB_FOLDER,
+                           "--title", "马厩归档总册", stdin_payload={"markdown": md})
+    if err:
+        return 3, f"新建云端总册失败（旧版未动）：{err}"
+    new_id = (data or {}).get("nodeBlockId", "")
+    if not new_id:
+        return 3, "新建返回无 nodeBlockId（旧版未动）"
+
+    moved, failed = [], []
+    for oid in olds:
+        _, err = space_call("space.workspace.move-node", "--node-id", oid,
+                            "--target-parent-id", LIB_QUARANTINE)
+        (moved if not err else failed).append(oid)
+
+    msg = [f"已发布新版：{new_id}", f"旧版移入隔离区 {len(moved)}/{len(olds)} 份"]
+    if failed:
+        msg.append(f"⚠️ 有 {len(failed)} 份旧版移动失败（{', '.join(failed)}），"
+                   "云端可能存在同名重复，需手工处理")
+    return (1 if failed else 0), "；".join(msg)
+
+
 def fingerprint(text: str) -> dict[str, object]:
     """从总册正文提取「漂移指纹」——只取结构化事实，抗导出格式差异。
 
@@ -329,32 +400,14 @@ def cloud_fingerprint(timeout_s: int = 120) -> tuple[dict[str, object] | None, s
     import time as _time
     import urllib.request
 
-    if not Path(LIB_SKILL).exists():
-        return None, "未找到资料库脚本（非 WorkBuddy 桌面端环境）"
-    py = HOME / ".workbuddy/binaries/python/envs/default/bin/python"
-    exe = str(py) if py.exists() else sys.executable
-
-    def call(api: str, *args: str) -> tuple[dict | None, str]:
-        cmd = [exe, LIB_SKILL, api, *args]
-        try:
-            r = subprocess.run(cmd, capture_output=True, text=True, timeout=60)
-        except (subprocess.TimeoutExpired, OSError) as exc:
-            return None, f"调用 {api} 失败: {type(exc).__name__}"
-        try:
-            return json.loads(r.stdout).get("data"), ""
-        except json.JSONDecodeError:
-            return None, f"{api} 返回不可解析（可能未登录或网络不可达）"
-
-    nodes, err = call("space.workspace.list-nodes", "--space-id", LIB_SPACE,
-                      "--parent-node-id", LIB_FOLDER, "--limit", "200")
+    nodes, err = cloud_nodes()
     if err:
         return None, err
-    node_id = next((n["id"] for n in (nodes or {}).get("nodes", [])
-                    if n.get("title") == "马厩归档总册"), "")
+    node_id = next((n["id"] for n in nodes if n.get("title") == "马厩归档总册"), "")
     if not node_id:
         return None, "云端「00 对话成果档案」里未找到《马厩归档总册》"
 
-    exp, err = call("space.manage.export-node", "--node-id", node_id, "--kind", "doc")
+    exp, err = space_call("space.manage.export-node", "--node-id", node_id, "--kind", "doc")
     if err:
         return None, err
     task = (exp or {}).get("taskId", "")
@@ -363,7 +416,7 @@ def cloud_fingerprint(timeout_s: int = 120) -> tuple[dict[str, object] | None, s
 
     deadline = _time.time() + timeout_s
     while _time.time() < deadline:
-        prog, err = call("space.manage.query-export-progress", "--task-id", task)
+        prog, err = space_call("space.manage.query-export-progress", "--task-id", task)
         if err:
             return None, err
         status = (prog or {}).get("status")
@@ -500,10 +553,27 @@ def main() -> int:
                     help="内置回归：多厩聚合 / _archive 排除 / 四态判据 / 对账三分支（临时目录，不碰真实数据）")
     ap.add_argument("--check-cloud", dest="check_cloud", action="store_true",
                     help="只读比对云端总册与本机的漂移指纹（0 一致 / 1 漂移 / 3 取不到）；不写云端")
+    ap.add_argument("--publish-cloud", dest="publish_cloud", action="store_true",
+                    help="把本机总册发布到云端（新建同名 → 旧版移入隔离区，可逆）；0 成功 / 2 无本机总册 / 3 失败")
     a = ap.parse_args()
 
     if a.self_test:
         return self_test()
+
+    if a.publish_cloud:
+        rc, msg = publish_cloud(Path(a.workbuddy_home))
+        print(msg)
+        if rc == 0:
+            cloud_fp, err = cloud_fingerprint()
+            local_fp = fingerprint((Path(a.workbuddy_home) / "马厩归档总册.md")
+                                   .read_text(encoding="utf-8"))
+            if err:
+                print(f"发布后复核未做成（{err}）；请稍后跑 --check-cloud 确认")
+            elif compare_fingerprints(local_fp, cloud_fp):
+                print("⚠️ 发布后指纹仍不一致，需核对：" + "；".join(compare_fingerprints(local_fp, cloud_fp)))
+            else:
+                print(f"发布后复核通过：{cloud_fp}")
+        return rc
 
     if a.check_cloud:
         local_path = Path(a.workbuddy_home) / "马厩归档总册.md"

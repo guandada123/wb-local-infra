@@ -187,7 +187,8 @@ python3 bin/majiu-archive-index.py --with-library       # 额外实读资料库�
 python3 bin/majiu-archive-index.py --with-library --out 总册.md
 python3 bin/majiu-archive-index.py --check 总册.md      # 0 一致 / 1 过期 / 2 文件不存在 / 3 无法比对
 python3 bin/majiu-archive-index.py --check-cloud        # 只读比对云端总册：0 一致 / 1 漂移 / 2 本机无总册 / 3 取不到
-python3 bin/majiu-archive-index.py --self-test          # 内置回归 15 项（临时目录，不碰真实数据）
+python3 bin/majiu-archive-index.py --publish-cloud      # 发布到云端：新建同名 → 旧版移隔离区 → 复核指纹
+python3 bin/majiu-archive-index.py --self-test          # 内置回归 16 项（临时目录，不碰真实数据）
 ```
 
 ### 云端漂移检测（`--check-cloud`，2026-12-05）
@@ -200,7 +201,28 @@ python3 bin/majiu-archive-index.py --self-test          # 内置回归 15 项（
 
 实测（2026-12-05）：云端 7 栏位 / 61 份 / 无厩列，本机 9 / 65 / 有厩列，三项全不同，2 秒报出。
 
-**不做自动覆盖**：`space.importer.create-doc` 只能新建（同名会产生重复副本），`space.workspace.submit-doc-edit` 需要 `ReviewAction` 结构而该结构未文档化。为「省一次手动上传」去猜写接口，风险大于收益。覆盖仍按 `archive-conversation` SKILL §4 手工上传；本命令只负责让漂移**可见**。
+**关于自动覆盖（2026-12-05 更新）**：`submit-doc-edit` 的 `ReviewAction` 结构已探明（见下节），但云端总册有 732 个块，逐块生成审阅 diff 不现实。因此不原地改，改用「新建 + 隔离旧版」的发布路径。
+
+### 云端发布（`--publish-cloud`，2026-12-05 实测走通）
+
+既然漂移天天可见也不是事，补了发布路径。**三步，已实跑验证 4.5 秒完成**：
+
+1. `create-doc` 在「00 对话成果档案」新建同名总册
+2. 把旧的同名节点 `move-node` 到「99 临时与测试」（`LIB_QUARANTINE`）
+3. 复核指纹，与本地一致才算成功
+
+**可逆性**：旧版不被删除，只是移入隔离区，随时可 `move-node` 移回。这也顺带形成云端版本历史（每次发布多一份旧版在隔离区）。
+
+**返回码**：`0` 发布并复核通过 ／ `2` 本机无总册 ／ `3` 失败（新建失败时**旧版不动**；移动失败会明写「云端可能同名重复，需手工处理」）。
+
+**探明但未采用的接口细节**（留给后来者，免得再探一遍）：
+
+| 接口 | 关键事实 |
+|---|---|
+| `space.workspace.submit-doc-edit` | `type` 取值**小写** `update`；需 `id`（目标块 id）+ `content`（必须为空串）+ `updateArgs.newContent`，且 `newContent` 必须带 `<Mark ar="delete">旧</Mark><Mark ar="insert">新</Mark>` 的 diff 标识 |
+| `space.workspace.get-doc-review` | 返回带块 id 的 DSL，是拿块 id 的唯一途径（`node-info` 不给块结构） |
+| `space.manage.export-node` | `kind` 要传节点类型 `doc`（不是 markdown/docx） |
+| `doc.get-link-content` | 对 doc 返回 `status: failed`，不适用 |
 
 三条硬约束（都有用例守着）：
 
