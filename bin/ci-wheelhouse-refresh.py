@@ -39,6 +39,24 @@ PY = Path(
 )
 
 
+def py_version(py: Path) -> str:
+    try:
+        r = subprocess.run([str(py), "-c", "import sys;print('%d.%d.%d' % sys.version_info[:3])"],
+                           capture_output=True, text=True, timeout=30)
+        return r.stdout.strip() or "?"
+    except Exception:  # noqa: BLE001
+        return "?"
+
+
+def py_version(py: Path) -> str:
+    try:
+        r = subprocess.run([str(py), "-c", "import sys;print('%d.%d.%d' % sys.version_info[:3])"],
+                           capture_output=True, text=True, timeout=30)
+        return r.stdout.strip() or "?"
+    except Exception:  # noqa: BLE001
+        return "?"
+
+
 def say(msg: str) -> None:
     line = f"[{datetime.now().strftime('%Y-%m-%d %H:%M:%S')}] {msg}"
     print(line, flush=True)
@@ -51,9 +69,14 @@ def main() -> int:
     if not LOCK.is_file():
         say(f"FAIL: lock 不存在 {LOCK}")
         return 1
-    if not PY.is_file():
-        say(f"FAIL: runner Python 不存在 {PY}（setup-python tool-cache 布局变了？）")
-        return 1
+    py = PY
+    if not py.is_file():
+        # 2026-12-05 审计 P2：tool-cache 路径会变（setup-python 解析到别的补丁版本 / 缓存被清）。
+        # 兜底用当前解释器（授权 python，cp313 arm64，与 CI 的 3.13 同 ABI）；
+        # 万一 ABI 不匹配，CI 侧离线安装会失败并自动回退在线——不会因此变红，只失去提速。
+        py = Path(sys.executable)
+        say(f"WARN: tool-cache Python 不存在（{PY}），改用当前解释器 {py}（{py_version(py)}）")
+    say(f"使用 Python: {py}（{py_version(py)}）")
 
     tmp = Path(tempfile.mkdtemp(prefix="ci-wh-"))
     try:
@@ -61,7 +84,7 @@ def main() -> int:
         # 用 pip wheel 而非 pip download：lock 里 jsonpath 等只有 sdist，
         # 离线安装会现编译且无索引必失败（2026-12-04 实测）；pip wheel 预编译成 wheel 后离线可装。
         r = subprocess.run(
-            [str(PY), "-m", "pip", "wheel", "-q", "--wheel-dir", str(tmp), "-r", str(LOCK)],
+            [str(py), "-m", "pip", "wheel", "-q", "--wheel-dir", str(tmp), "-r", str(LOCK)],
             capture_output=True, text=True,
         )
         if r.returncode != 0:
@@ -69,7 +92,7 @@ def main() -> int:
             return 1
         say("构建/下载 psycopg2 wheel（需 pg_config，已在本机验证可用）")
         r2 = subprocess.run(
-            [str(PY), "-m", "pip", "wheel", "-q", "--wheel-dir", str(tmp), "psycopg2"],
+            [str(py), "-m", "pip", "wheel", "-q", "--wheel-dir", str(tmp), "psycopg2"],
             capture_output=True, text=True,
         )
         if r2.returncode != 0:
