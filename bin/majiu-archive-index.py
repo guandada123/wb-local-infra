@@ -100,8 +100,37 @@ def find_ledgers(workbuddy: Path) -> list[tuple[str, Path]]:
     return found
 
 
+def _date_key(dirname: str) -> str:
+    """从 conversation 目录名提取 `YYYY-MM-DD` 形式的日期键。
+
+    2026-12-06 修：归档包补录区存在非标准目录名（如 `20261116-claw-maintenance`，
+    漏连字符且带后缀）。原来直接 `split("-conversation")[0]` 再取前 10 字符，
+    会得到 `20261116-c` 这种脏值，把总册的时间跨度写成「…→20261116-c」。
+    这里统一归一化，标准名与非标准名都得到同一形态。
+    """
+    m = re.match(r"(\d{4})-?(\d{2})-?(\d{2})", dirname)
+    if m:
+        return f"{m.group(1)}-{m.group(2)}-{m.group(3)}"
+    return dirname.split("-conversation")[0]
+
+
+def _archive_files(d: Path) -> list[Path]:
+    """列出一个 conversation 目录内的全部成果档案文件；没有则返回空列表。
+
+    2026-12-06 修：历史命名不统一，且**同一目录可能有多份**。
+    实测写法有四种：`成果档案.md`、`对话成果档案_YYYYMMDD_*.md`、
+    `成果档案-2-*.md`、`成果档案_*.md`。原实现硬编码 `d / "成果档案.md"` 且每目录只取一份，
+    导致 4 份真档案被静默漏统计（`成果档案-2-CI门禁假绿…` 与标准名同目录故被顶掉）。
+
+    判据：文件名含「档案」的 md。**不用「首行含档案」判据** —— 那需读文件，
+    且 `新对话开场.md`、`vibecoding-tutorial-apply-guide.md` 这类非档案文件在
+    conversation 目录内但不含「档案」二字，文件名判据正好排除。
+    """
+    return sorted(p for p in d.glob("*.md") if "档案" in p.name)
+
+
 def find_local_archives(workbuddy: Path) -> list[tuple[str, str]]:
-    """本机成果档案：Claw/.workbuddy/archive 与 <workbuddy>/2026-*/archive 两处。"""
+    """本机成果档案：Claw 内嵌归档、会话工作区、_workspaces、以及归档包补录区。"""
     found = []
     roots = [
         (workbuddy / "Claw" / ".workbuddy" / "archive", "*-conversation"),
@@ -109,14 +138,17 @@ def find_local_archives(workbuddy: Path) -> list[tuple[str, str]]:
         # 2026-12-05 补：_workspaces 下的工作区同样有归档（实测漏了 system-maintenance 1 份）。
         # 注意不扫 _archive/**：那里是已归档栏位本体，含同内容重复副本（md5 相同）。
         (workbuddy / "_workspaces", "*/archive/*-conversation"),
+        # 2026-12-06 补：唯一例外 —— 从 11-20 归档包提取的补录区。
+        # 它是「本机已有但被压缩」的档案，提取时已按 md5 剔除与活目录重复的副本，
+        # 故不违反上面「不扫 _archive」的理由。精确指定子目录，不用 `_archive/*` 通配。
+        (workbuddy / "_archive" / "会话档案补录", "*/archive/*"),
     ]
     for base, pattern in roots:
         if not base.exists():
             continue
         for d in sorted(base.glob(pattern)):
-            f = d / "成果档案.md"
-            if f.exists():
-                found.append((d.name.split("-conversation")[0], str(f)))
+            for f in _archive_files(d):
+                found.append((_date_key(d.name), str(f)))
     return found
 
 
@@ -580,6 +612,27 @@ def self_test() -> int:
         d, e = parse_space_response('{"data":null}')
         ck("解析·data 为 null 无 error 不算失败", d is None and e == "",
            "空结果应由调用方判断，不在此层报错")
+
+        # 回归（2026-12-06 实测缺陷）：档案文件名不统一，且同目录可能多份。
+        # 原硬编码「成果档案.md」且每目录只取一份，实测漏统计 4 份。
+        # 四个用例覆盖：标准名、非标准名、同目录多份、非档案文件不误收。
+        b1 = root / "2026-03-01-00-00-00" / "archive"
+        for sub, fnames in (("2026-03-02-conversation", ["对话成果档案_20260302_甲.md"]),
+                            ("2026-03-03-conversation", ["成果档案.md"]),
+                            ("2026-03-04-conversation", ["vibecoding-tutorial-apply-guide.md"]),
+                            ("2026-03-05-conversation", ["成果档案.md", "成果档案-2-乙.md"])):
+            dd = b1 / sub
+            dd.mkdir(parents=True, exist_ok=True)
+            for fn in fnames:
+                (dd / fn).write_text("# 也许\n", encoding="utf-8")
+        pairs = find_local_archives(root)
+        got = {Path(p).parent.name for _, p in pairs}
+        ck("档案·非标准命名可识别", "2026-03-02-conversation" in got, str(sorted(got)))
+        ck("档案·标准命名可识别", "2026-03-03-conversation" in got, str(sorted(got)))
+        ck("档案·非档案名不误收", "2026-03-04-conversation" not in got,
+           "教程类文件不应被当成成果档案")
+        multi = [p for k, p in pairs if Path(p).parent.name == "2026-03-05-conversation"]
+        ck("档案·同目录多份都计入", len(multi) == 2, f"{len(multi)} 份: {[Path(x).name for x in multi]}")
 
     passed = sum(1 for _, ok, _ in checks if ok)
     for name, ok, detail in checks:
