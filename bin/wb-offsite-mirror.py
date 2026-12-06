@@ -25,7 +25,8 @@
   V1 源与落点必须不同物理卷（按 st_dev，不看路径前缀）
   V2 每一项源必须存在且非空；含通配的项必须至少展开出 1 个目录
      —— 源不可见时不许当「0 项全通过」（这是本项目踩过的最贵的一类坑）
-  V3 源里每个 (相对路径, 字节数) 必须原样存在于落点 —— 集合包含，不是数量比对
+  V3 源里每个 (相对路径, 字节数) 必须原样存在于落点 —— 集合包含，不是数量比对；
+     源侧滚动归档（memory_archive_*）与秒级 mtime 追加算 WARN，不算备份损坏
   V4 抽样 sha256（默认 30 个，`--sample 0` 全量）防同大小内容损坏
   V5 落点上有源已没有的旧文件 → 只 WARN。这是一份备份，不跟随删除
   V6 单文件 sqlite 库（DB_ITEMS）：副本可打开、quick_check 通过、与 sidecar 一致、
@@ -75,6 +76,11 @@ PING_CONF = Path(os.path.expanduser("~/.local/etc/wb-offsite-mirror.conf"))
 # backup API 能给出一个自洽的时间点，所以这类文件不进 rsync 清单。
 DB_ITEMS = ["workbuddy_data/workbuddy.db"]
 DB_MAX_AGE_H = 26
+# 活文件（会话 JSONL / 自动化 memory）在两次 run 之间一直在追加。源与落点的 mtime 落在
+# 同一秒时，原来的 `> dest_mtime + 1e-6` 只差微秒级就得看运气 —— 2026-12-06 03:22 判对了 1 个、
+# 10:15 同一批文件全被判成「源未再更新 ⇒ 复制不完整」，红项数从 1 跳到 24。1 秒足够把
+# 「同时发生」与「源真的停在那儿」分开，又比 rsync 的秒级 mtime 粒度不会误放宽。
+MTIME_TOL_S = 1.0
 REMIND_DAYS = 7
 
 # 容量闸门：写完之后内盘至少还要剩这么多。20 GiB 不是拍脑袋 —— 系统更新包、编译临时文件、
@@ -113,8 +119,12 @@ def expand_items(src_root: Path) -> list[tuple[str, Path]]:
     return out
 
 
-def walk(root: Path) -> dict[str, int]:
-    """相对路径 → 字节数。落点可能不存在/不可读，一律返回空而不抛。"""
+def walk(root: Path, dirs_out: dict[str, set[str]] | None = None) -> dict[str, int]:
+    """相对路径 → 字节数。落点可能不存在/不可读，一律返回空而不抛。
+
+    `dirs_out`（可选）：收集「目录相对路径 → 该目录下的文件名集合」，供 V3 判断
+    「落点偏短是不是源侧滚动归档造成的」（需要知道同目录里有哪些归档文件）。
+    """
     files: dict[str, int] = {}
     if not root.is_dir():
         return files
@@ -125,7 +135,11 @@ def walk(root: Path) -> dict[str, int]:
                 continue
             try:
                 if p.is_file() and not p.is_symlink():
-                    files[str(p.relative_to(root))] = p.stat().st_size
+                    rel = str(p.relative_to(root))
+                    files[rel] = p.stat().st_size
+                    if dirs_out is not None:
+                        parent = str(Path(rel).parent)
+                        dirs_out.setdefault("" if parent == "." else parent, set()).add(fn)
             except OSError:
                 continue
     return files
@@ -203,6 +217,33 @@ def sha256_of(p: Path, chunk: int = 1 << 20) -> str:
                 break
             h.update(b)
     return h.hexdigest()
+
+
+def _rollover_explains(src_dir: Path, dst_dir: Path,
+                       src_map: dict[str, int], dst_map: dict[str, int]) -> str | None:
+    """落点偏短时，能不能用「源侧滚动归档」解释掉？
+
+    背景（2026-12-06 03:22 真实故障）：`rotate_automation_memory.py` 每次滚动归档都会
+    **重写**源侧 `memory.md` —— 旧条目搬进 `memory_archive_<date>.md`，头部再插一行归档注释。
+    于是源文件比落点**小**，而落点那份旧版本仍能在源目录里找到（在归档文件里）。
+    旧判据只看「落点是不是源的前缀」→ 归档后必然不是前缀 → 21 个档位天天报「复制不完整」。
+
+    判据（三条同时成立才认，任一不成立就返回 None，让调用方照旧报 FAIL）：
+      · 源侧出现了落点没有的 `memory_archive_*` 文件（有东西被搬走了）；
+      · 落点目录总量 ≤ 源目录总量（源**没有**丢数据，只是改了版式）；
+      · 落点偏短（调用方已判）。
+    这是「解释」，不是「放过」：源真的丢过数据时目录总量会小于落点，这条立刻失效。
+    """
+    if not src_dir.is_dir():
+        return None
+    src_arch = {n for n in src_map if n.startswith("memory_archive_")}
+    dst_arch = {n for n in dst_map if n.startswith("memory_archive_")}
+    only_src = sorted(src_arch - dst_arch)
+    if not only_src:
+        return None
+    if sum(dst_map.values()) > sum(src_map.values()):
+        return None
+    return only_src[0]
 
 
 def _is_prefix(dst: Path, src: Path, n: int) -> bool:
@@ -409,6 +450,7 @@ def verify(src_root: Path, dest_root: Path, sample: int = 30,
     total_files = total_bytes = 0
     dest_map_all: dict[str, dict[str, int]] = {}
     skip_hash: set[tuple[str, str]] = set()
+    rewritten: list[str] = []
 
     def _mt(f: Path) -> float:
         try:
@@ -417,8 +459,10 @@ def verify(src_root: Path, dest_root: Path, sample: int = 30,
             return 0.0
 
     for name, p in pairs:
-        s_map = walk(p)
-        d_map = walk(dest_root / name)
+        src_dirs: dict[str, set[str]] = {}
+        dst_dirs: dict[str, set[str]] = {}
+        s_map = walk(p, src_dirs)
+        d_map = walk(dest_root / name, dst_dirs)
         dest_map_all[name] = d_map
         total_files += len(s_map)
         total_bytes += sum(s_map.values())
@@ -438,10 +482,20 @@ def verify(src_root: Path, dest_root: Path, sample: int = 30,
                 wrong.append(f"{name}/{rel} 落点更大 {dsz}>{size}")
             elif dsz == 0:
                 wrong.append(f"{name}/{rel} 落点 0 字节")
-            elif _is_prefix(dest_root / name / rel, p / rel, dsz) and _mt(p / rel) > _mt(dest_root / name / rel) + 1e-6:
+            elif _is_prefix(dest_root / name / rel, p / rel, dsz) and \
+                    _mt(p / rel) > _mt(dest_root / name / rel) + MTIME_TOL_S:
                 grown.append(f"{name}/{rel}")
                 skip_hash.add((name, rel))
             else:
+                parent = str(Path(rel).parent)
+                arch = _rollover_explains(
+                    p / parent, dest_root / name / parent,
+                    {n: sz for n, sz in s_map.items() if str(Path(n).parent) == parent},
+                    {n: sz for n, sz in d_map.items() if str(Path(n).parent) == parent})
+                if arch:
+                    rewritten.append(f"{name}/{rel}（源侧已滚动归档到 {arch}）")
+                    skip_hash.add((name, rel))
+                    continue
                 wrong.append(f"{name}/{rel} 落点偏短且源未再更新（复制不完整 {dsz}≠{size}）")
 
     age_h = (time.time() - since) / 3600 if since else None
@@ -460,13 +514,18 @@ def verify(src_root: Path, dest_root: Path, sample: int = 30,
         add("V3", True,
             f"{total_files - len(fresh) - len(grown)} 文件逐一对齐；{len(fresh)} 个是上次成功"
             f"之后新增的（例：{fresh[:2]}），下次 run 补全", level="WARN")
-    elif grown:
-        if len(grown) > cap:
-            add("V3", False, f"{len(grown)}/{total_files} 个文件与源不同（上限 {cap}）—— 太多")
+    elif grown or rewritten:
+        n = len(grown) + len(rewritten)
+        if n > cap:
+            add("V3", False, f"{n}/{total_files} 个文件与源不同（上限 {cap}）—— 太多")
         else:
-            add("V3", True,
-                f"{total_files - len(grown)} 文件逐一对齐；{len(grown)} 个复制后源又增长"
-                f"（前缀一致，下次补全）：{grown[:2]}", level="WARN")
+            bits = []
+            if grown:
+                bits.append(f"{len(grown)} 个复制后源又增长（前缀一致，下次补全）：{grown[:2]}")
+            if rewritten:
+                bits.append(f"{len(rewritten)} 个被源侧滚动归档重写（旧内容在归档文件里，"
+                            f"下次补全）：{rewritten[:2]}")
+            add("V3", True, f"{total_files - n} 文件逐一对齐；" + "；".join(bits), level="WARN")
     else:
         add("V3", True, f"{total_files} 文件 / {total_bytes} 字节逐一对齐")
 
@@ -776,6 +835,32 @@ def cmd_self_test() -> int:
         assert "V3" in warns(src, root / "dst"), "应报 WARN"
         return []
 
+    def case_rolled_archive(root: Path) -> list[str]:
+        """源侧滚动归档：主文件被重写变小、旧条目搬进 memory_archive_*；源目录总量 ≥ 落点。
+
+        这是 2026-12-06 那条「离线镜像校验未通过」告警的真因 —— 21 个档位天天这样。
+        必须只 WARN：落点那份旧版本还能在源目录的归档文件里找到，没丢数据。
+        """
+        src = build(root)
+        mem = root / "src/WorkBuddy/ws1/.workbuddy/memory"
+        main = mem / "m.md"
+        old = main.read_bytes()
+        arch = mem / "memory_archive_2026-11-22.md"
+        arch.write_bytes(old[: len(old) // 2])                 # 旧条目搬进归档
+        note = "<!-- 滚动归档注释 -->\n".encode("utf-8")
+        main.write_bytes(note + old[len(old) // 2:] + b"new-tail")
+        assert reds(src, root / "dst", since=time.time() - 3600) == [], "滚动归档不该判红"
+        assert "V3" in warns(src, root / "dst", since=time.time() - 3600), "应报 WARN"
+        return []
+
+    def case_rolled_archive_but_src_shrank(root: Path) -> list[str]:
+        """负控：源目录总量比落点小（源真的丢过数据）→ 即便有归档文件也必须红。"""
+        src = build(root)
+        mem = root / "src/WorkBuddy/ws1/.workbuddy/memory"
+        (mem / "memory_archive_2026-11-22.md").write_bytes(b"tiny")
+        (mem / "m.md").write_bytes(b"tiny")                    # 远小于落点那份
+        return reds(src, root / "dst", since=time.time() - 3600)
+
     def case_dst_bigger(root: Path) -> list[str]:
         """落点比源还大：只可能是串写/损坏，必须红。"""
         src = build(root)
@@ -947,6 +1032,8 @@ def cmd_self_test() -> int:
         ("源与落点同卷", case_same_volume, ["V1"]),
         ("复制后源又增长", case_grown_after_copy, []),
         ("落点比源还大", case_dst_bigger, ["V3", "V4"]),
+        ("源侧滚动归档（真因）", case_rolled_archive, []),
+        ("负控：归档了但源真的少了", case_rolled_archive_but_src_shrank, ["V3"]),
         ("上次成功后新增文件", case_fresh_since_ok, []),
         ("上次成功已 48 小时", case_stale_since, ["V3"]),
         ("落点有多余旧文件", case_stale_ok, []),
