@@ -30,6 +30,7 @@ import os
 import re
 import subprocess
 import sys
+import time
 from pathlib import Path
 
 HOME = Path.home()
@@ -40,6 +41,8 @@ LIB_FOLDER = "NO8kdWuj4SS5PizPfbZEjh"
 # 「99 临时与测试」——隔离区。资料库没有删除接口，移入这里即可下线且随时可移回。
 # 2026-12-05 发布新版总册时，旧版会被移到这里当版本历史。
 LIB_QUARANTINE = "ogcKsWpBNRdCxFfe5VSjlX"
+# 云端总册标题。三处用到（查旧版 / 新建 / 复核定位），抽常量避免改一处漏两处。
+LEDGER_TITLE = "马厩归档总册"
 LIB_SKILL = (
     "/Applications/WorkBuddy.app/Contents/Resources/app.asar.unpacked/resources/"
     "plugins/workbuddy-builtin/skills/library/space_api.py"
@@ -386,6 +389,15 @@ def cloud_nodes() -> tuple[list[dict], str]:
     return data.get("nodes", []), ""
 
 
+def _quarantine_title(base: str, stamp: str) -> str:
+    """隔离副本的标注标题。纯函数，便于自检。
+
+    2026-12-06 修：`--publish-cloud` 原先只 move 不改名，隔离区里积了 4 个标题相同的
+    「马厩归档总册」无法分辨哪个是第几版。加时间戳标注后一眼可辨。
+    """
+    return f"{base}（旧版·隔离于{stamp}）"
+
+
 def publish_cloud(workbuddy: Path) -> tuple[int, str]:
     """把本机总册发布到云端：新建同名 → 旧版移入隔离区 → 返回新 node id。
 
@@ -401,24 +413,37 @@ def publish_cloud(workbuddy: Path) -> tuple[int, str]:
     nodes, err = cloud_nodes()
     if err:
         return 3, f"读取云端清单失败：{err}"
-    olds = [n["id"] for n in nodes if n.get("title") == "马厩归档总册"]
+    olds = [n["id"] for n in nodes if n.get("title") == LEDGER_TITLE]
 
     data, err = space_call("space.importer.create-doc", "--stdin",
                            "--space-id", LIB_SPACE, "--parent-id", LIB_FOLDER,
-                           "--title", "马厩归档总册", stdin_payload={"markdown": md})
+                           "--title", LEDGER_TITLE, stdin_payload={"markdown": md})
     if err:
         return 3, f"新建云端总册失败（旧版未动）：{err}"
     new_id = (data or {}).get("nodeBlockId", "")
     if not new_id:
         return 3, "新建返回无 nodeBlockId（旧版未动）"
 
-    moved, failed = [], []
+    moved, failed, unnamed = [], [], []
+    stamp = time.strftime("%Y%m%d-%H%M")
     for oid in olds:
         _, err = space_call("space.workspace.move-node", "--node-id", oid,
                             "--target-parent-id", LIB_QUARANTINE)
-        (moved if not err else failed).append(oid)
+        if err:
+            failed.append(oid)
+            continue
+        moved.append(oid)
+        # 2026-12-06 修：原先只移动不改名，隔离区里多个「马厩归档总册」标题相同无法分辨
+        # （实测积到 4 个无标注的）。改名失败不影响隔离本身，单列出来提示。
+        _, rerr = space_call("space.workspace.rename-node", "--node-id", oid,
+                             "--title", _quarantine_title(LEDGER_TITLE, stamp))
+        if rerr:
+            unnamed.append(oid)
 
     msg = [f"已发布新版：{new_id}", f"旧版移入隔离区 {len(moved)}/{len(olds)} 份"]
+    if unnamed:
+        msg.append(f"其中 {len(unnamed)} 份改名失败（{', '.join(unnamed)}）—— "
+                   "位置已隔离，仅标题未标注，可手工改")
     if failed:
         msg.append(f"⚠️ 有 {len(failed)} 份旧版移动失败（{', '.join(failed)}），"
                    "云端可能存在同名重复，需手工处理")
@@ -468,7 +493,7 @@ def cloud_fingerprint(timeout_s: int = 120) -> tuple[dict[str, object] | None, s
     nodes, err = cloud_nodes()
     if err:
         return None, err
-    node_id = next((n["id"] for n in nodes if n.get("title") == "马厩归档总册"), "")
+    node_id = next((n["id"] for n in nodes if n.get("title") == LEDGER_TITLE), "")
     if not node_id:
         return None, "云端「00 对话成果档案」里未找到《马厩归档总册》"
 
@@ -612,6 +637,11 @@ def self_test() -> int:
         d, e = parse_space_response('{"data":null}')
         ck("解析·data 为 null 无 error 不算失败", d is None and e == "",
            "空结果应由调用方判断，不在此层报错")
+
+        # 回归（2026-12-06）：隔离副本标题必须带时间戳，否则隔离区多个同名总册无法分辨
+        ck("隔离标题·带时间戳", _quarantine_title("马厩归档总册", "20261206-1151")
+           == "马厩归档总册（旧版·隔离于20261206-1151）",
+           _quarantine_title("马厩归档总册", "20261206-1151"))
 
         # 回归（2026-12-06 实测缺陷）：档案文件名不统一，且同目录可能多份。
         # 原硬编码「成果档案.md」且每目录只取一份，实测漏统计 4 份。
