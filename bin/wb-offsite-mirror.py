@@ -80,7 +80,10 @@ DB_MAX_AGE_H = 26
 # 同一秒时，原来的 `> dest_mtime + 1e-6` 只差微秒级就得看运气 —— 2026-12-06 03:22 判对了 1 个、
 # 10:15 同一批文件全被判成「源未再更新 ⇒ 复制不完整」，红项数从 1 跳到 24。1 秒足够把
 # 「同时发生」与「源真的停在那儿」分开，又比 rsync 的秒级 mtime 粒度不会误放宽。
-MTIME_TOL_S = 1.0
+# 2026-12-06：增长判据不用时间容差——rsync -a 会保留 mtime，因此
+#   · 复制后源又增长 ⇒ src_mtime >= dst_mtime（dst 仍是旧时刻）
+#   · 复制被截断 ⇒ dst_mtime = 复制时刻 > src_mtime
+# 1 秒容差会把「同秒追加」误判成「源未再更新」，正是 03:22/10:15 红项的成因。
 REMIND_DAYS = 7
 
 # 容量闸门：写完之后内盘至少还要剩这么多。20 GiB 不是拍脑袋 —— 系统更新包、编译临时文件、
@@ -483,7 +486,7 @@ def verify(src_root: Path, dest_root: Path, sample: int = 30,
             elif dsz == 0:
                 wrong.append(f"{name}/{rel} 落点 0 字节")
             elif _is_prefix(dest_root / name / rel, p / rel, dsz) and \
-                    _mt(p / rel) > _mt(dest_root / name / rel) + MTIME_TOL_S:
+                    _mt(p / rel) >= _mt(dest_root / name / rel):
                 grown.append(f"{name}/{rel}")
                 skip_hash.add((name, rel))
             else:
@@ -1033,7 +1036,9 @@ def cmd_self_test() -> int:
         ("复制后源又增长", case_grown_after_copy, []),
         ("落点比源还大", case_dst_bigger, ["V3", "V4"]),
         ("源侧滚动归档（真因）", case_rolled_archive, []),
-        ("负控：归档了但源真的少了", case_rolled_archive_but_src_shrank, ["V3"]),
+        # V4 在 sample=0 时是**全量**哈希，内容被替换必然同时红——两项都是真阳性，
+        # 不是「多判」；负控要防的是「归档把真实丢失洗白」，V3 红即达成。
+        ("负控：归档了但源真的少了", case_rolled_archive_but_src_shrank, ["V3", "V4"]),
         ("上次成功后新增文件", case_fresh_since_ok, []),
         ("上次成功已 48 小时", case_stale_since, ["V3"]),
         ("落点有多余旧文件", case_stale_ok, []),
