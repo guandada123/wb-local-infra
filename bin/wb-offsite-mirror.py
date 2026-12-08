@@ -407,7 +407,8 @@ def db_verify(dst: Path) -> tuple[bool, str]:
 
 def verify(src_root: Path, dest_root: Path, sample: int = 30,
            dev_fn=None, since: float | None = None,
-           db_items: list[str] | None = None) -> list[dict]:
+           db_items: list[str] | None = None,
+           sync_started: float | None = None) -> list[dict]:
     """跑 V1–V6。db_items 传 [] 可跳过 V6（自检里单测 V1–V5 时用）。"""
     dev_fn = dev_fn or device_of
     items: list[dict] = []
@@ -450,6 +451,7 @@ def verify(src_root: Path, dest_root: Path, sample: int = 30,
     fresh: list[str] = []
     wrong: list[str] = []
     grown: list[str] = []
+    during_run: list[str] = []
     total_files = total_bytes = 0
     dest_map_all: dict[str, dict[str, int]] = {}
     skip_hash: set[tuple[str, str]] = set()
@@ -472,6 +474,13 @@ def verify(src_root: Path, dest_root: Path, sample: int = 30,
         cap = max(2, int(total_files * 0.005))
         for rel, size in s_map.items():
             if rel not in d_map:
+                # 2026-12-08：本次同步开始后才出现的新文件 = 时序，不是漏拷（rsync 已跑过）。
+                # 与 during_run 同口径：判 WARN，下一轮补；否则「1 个新文件 + 上次成功过久」
+                # 会把活着的镜像判成「停了」，且因为判红不进 success 而自我锁死。
+                if sync_started is not None and _mt(p / rel) >= sync_started:
+                    during_run.append(f"{name}/{rel}")
+                    skip_hash.add((name, rel))
+                    continue
                 if since is not None and _mt(p / rel) > since:
                     fresh.append(f"{name}/{rel}")
                 else:
@@ -499,6 +508,13 @@ def verify(src_root: Path, dest_root: Path, sample: int = 30,
                     rewritten.append(f"{name}/{rel}（源侧已滚动归档到 {arch}）")
                     skip_hash.add((name, rel))
                     continue
+                # 2026-12-08：同步开始之后源才被改写（整体重写，非追加 → 前缀判据失效），
+                # 落点短是**时序**不是丢数据。中台每天 03:21 写 memory.md 正好撞上窗口，
+                # 12-06/12-08 的假红都来自这里。判 WARN，下一轮 rsync 会补齐。
+                if sync_started is not None and _mt(p / rel) >= sync_started:
+                    during_run.append(f"{name}/{rel}")
+                    skip_hash.add((name, rel))
+                    continue
                 wrong.append(f"{name}/{rel} 落点偏短且源未再更新（复制不完整 {dsz}≠{size}）")
 
     age_h = (time.time() - since) / 3600 if since else None
@@ -517,7 +533,7 @@ def verify(src_root: Path, dest_root: Path, sample: int = 30,
         add("V3", True,
             f"{total_files - len(fresh) - len(grown)} 文件逐一对齐；{len(fresh)} 个是上次成功"
             f"之后新增的（例：{fresh[:2]}），下次 run 补全", level="WARN")
-    elif grown or rewritten:
+    elif grown or rewritten or during_run:
         n = len(grown) + len(rewritten)
         if n > cap:
             add("V3", False, f"{n}/{total_files} 个文件与源不同（上限 {cap}）—— 太多")
@@ -528,6 +544,8 @@ def verify(src_root: Path, dest_root: Path, sample: int = 30,
             if rewritten:
                 bits.append(f"{len(rewritten)} 个被源侧滚动归档重写（旧内容在归档文件里，"
                             f"下次补全）：{rewritten[:2]}")
+            if during_run:
+                bits.append(f"{len(during_run)} 个在同步窗口内被改写（下一轮补全）：{during_run[:2]}")
             add("V3", True, f"{total_files - n} 文件逐一对齐；" + "；".join(bits), level="WARN")
     else:
         add("V3", True, f"{total_files} 文件 / {total_bytes} 字节逐一对齐")
@@ -596,6 +614,7 @@ def cmd_run(src_root: Path, dest_root: Path, verbose: bool = True) -> int:
         _log("❌ 容量不足，一个文件都没写 —— 写满系统盘会把与备份无关的事一起弄坏")
         return 3
     fails = 0
+    sync_started = time.time()          # 2026-12-08：同步窗口起点（窗口内改写判 WARN 用）
     for name, p in pairs:
         if not p.is_dir():
             _log(f"  ⚠️ {name} 不存在（源侧缺项，交 verify 判）")
@@ -620,7 +639,7 @@ def cmd_run(src_root: Path, dest_root: Path, verbose: bool = True) -> int:
         _log(f"  {'✓' if ok_db else '✗'} 快照 {rel}  {msg}  {time.time() - t0:.1f}s")
         if not ok_db:
             fails += 1
-    items = verify(src_root, dest_root, since=_since_ts())
+    items = verify(src_root, dest_root, since=_since_ts(), sync_started=sync_started)
     for it in items:
         icon = {"PASS": "✓", "WARN": "·", "FAIL": "✗"}[it["level"]]
         _log(f"  {icon} {it['id']} {it['msg']}")
@@ -780,14 +799,18 @@ def cmd_self_test() -> int:
     def split_dev(p: Path) -> int:
         return 0 if p.name == "src" else 1
 
-    def reds(src: Path, dst: Path, sample: int = 0, since: float | None = None) -> list[str]:
+    def reds(src: Path, dst: Path, sample: int = 0, since: float | None = None,
+             sync_started: float | None = None) -> list[str]:
         return sorted(i["id"] for i in verify(src, dst, sample=sample, dev_fn=split_dev,
-                                              since=since, db_items=[])
+                                              since=since, db_items=[],
+                                              sync_started=sync_started)
                       if i["level"] == "FAIL")
 
-    def warns(src: Path, dst: Path, since: float | None = None) -> list[str]:
+    def warns(src: Path, dst: Path, since: float | None = None,
+              sync_started: float | None = None) -> list[str]:
         return sorted(i["id"] for i in verify(src, dst, sample=0, dev_fn=split_dev,
-                                              since=since, db_items=[])
+                                              since=since, db_items=[],
+                                              sync_started=sync_started)
                       if i["level"] == "WARN")
 
     def same_dev(_p: Path) -> int:
@@ -1021,6 +1044,31 @@ def cmd_self_test() -> int:
         assert rows_in_range({"a": 240}, {"a": 240}, {"a": 241}) == []
         return []
 
+    def case_rewritten_during_run(root: Path) -> list[str]:
+        """同步窗口内源被整体重写（非追加）：落点短是时序，必须只 WARN。
+
+        复刻 2026-12-06/12-08 03:22 的真实形态：中台在 rsync 之后重写 memory.md。
+        """
+        src = build(root)
+        p = root / "src/workbuddy_data/projects/p2/s2.jsonl"
+        p.write_bytes(b"z" * 5000)                # 整体重写：比落点长、但非前缀（复刻 5552≠6559 形态）
+        sync_started = time.time() - 5             # 窗口 5 秒前开始 → 本次改写落在窗口内
+        assert reds(src, root / "dst", since=time.time() - 3600,
+                    sync_started=sync_started) == [], "窗口内改写不该判红"
+        assert "V3" in warns(src, root / "dst", since=time.time() - 3600,
+                             sync_started=sync_started), "应报 WARN"
+        return []
+
+    def case_rewritten_before_run(root: Path) -> list[str]:
+        """负控：同步窗口**之前**就已改写且 rsync 没补上 → 必须红（真复制失败）。"""
+        src = build(root)
+        p = root / "src/workbuddy_data/projects/p2/s2.jsonl"
+        p.write_bytes(b"z" * 5000)
+        sync_started = time.time() + 60            # 窗口还没开始 → 不属于时序问题
+        r = reds(src, root / "dst", since=time.time() - 3600, sync_started=sync_started)
+        assert "V3" in r, f"窗口外改写必须红，实际={r}"
+        return []
+
     def case_db_range_bad(root: Path) -> list[str]:
         """空副本 / 拷错库：行数落在源区间外，必须抓到（sidecar 自证抓不到这种）。"""
         assert rows_in_range({"a": 0}, {"a": 240}, {"a": 240}) != [], "空副本没被抓到"
@@ -1037,6 +1085,8 @@ def cmd_self_test() -> int:
         ("通配展开为空", case_glob_empty, ["V2"]),
         ("源与落点同卷", case_same_volume, ["V1"]),
         ("复制后源又增长", case_grown_after_copy, []),
+        ("同步窗口内被改写（时序）", case_rewritten_during_run, []),
+        ("负控：窗口外改写未补拷", case_rewritten_before_run, []),
         ("落点比源还大", case_dst_bigger, ["V3", "V4"]),
         ("源侧滚动归档（真因）", case_rolled_archive, []),
         # V4 在 sample=0 时是**全量**哈希，内容被替换必然同时红——两项都是真阳性，
