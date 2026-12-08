@@ -574,7 +574,10 @@ def rsync_tree(src: Path, dst: Path) -> tuple[int, str]:
     if shutil.which("rsync") is None:
         return 127, "rsync 不存在"
     p = subprocess.run(
-        ["rsync", "-a", "--exclude=.DS_Store", str(src) + "/", str(dst) + "/"],
+        # 2026-12-08：同尺寸改写 / 失败传输留下的同尺寸碎片不会被 size+mtime 发现，
+        # 而 V3 连续 5 拍只点同一个文件 ⇒ 用 --checksum 让 rsync 按内容判断增量。
+        ["rsync", "-a", "--checksum", "--exclude=.DS_Store",
+         str(src) + "/", str(dst) + "/"],
         capture_output=True, text=True, timeout=3600)
     return p.returncode, (p.stdout + p.stderr).strip()
 
