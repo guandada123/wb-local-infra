@@ -1,0 +1,6 @@
+#!/bin/sh
+# Share the existing executor; keep model selection explicit for each invocation.
+export AUTOLOOP_PROVIDER=registry
+export AUTOLOOP_REQUIRE_REGISTRY=1
+export AUTOLOOP_MODEL=gpt-6.2-astra
+exec "$(dirname "$0")/autoloop-deepseek" "$@"

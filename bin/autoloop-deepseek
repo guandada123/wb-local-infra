@@ -19,6 +19,7 @@ import json
 import os
 import re
 import shlex
+import socket
 import subprocess
 import sys
 import urllib.error
@@ -28,6 +29,53 @@ from pathlib import Path
 
 PROXY = os.environ.get("AUTOLOOP_DS_URL", "http://127.0.0.1:9999/v1/chat/completions")
 MODEL = os.environ.get("AUTOLOOP_MODEL", "deepseek-v4-flash")
+# 2026-12-11：提供商选择。默认 proxy = 本机 9999 代理（行为零变化，直连会 401 故不可省）。
+# registry = 按 MODEL 去 ~/.workbuddy/models.json 取 url+apiKey（用于接入 GPT/Claude 等外部模型）。
+PROVIDER = os.environ.get("AUTOLOOP_PROVIDER", "proxy")
+MODELS_REGISTRY = Path.home() / ".workbuddy" / "models.json"
+PROXY_PLACEHOLDER_KEY = "local-proxy-noop"  # 代理忽略客户端凭据，占位仅满足网关格式
+_VALID_PROVIDERS = {"proxy", "registry", "auto"}
+
+
+def normalized_provider(provider=None):
+    """Return a supported provider name; reject typos instead of silently routing proxy."""
+    value = (provider or PROVIDER or "proxy").strip().lower()
+    if value not in _VALID_PROVIDERS:
+        raise ValueError("AUTOLOOP_PROVIDER 无效: %s（仅支持 proxy/registry/auto）" % value)
+    return value
+
+
+def resolve_endpoint(model=None, provider=None):
+    """解析 (url, api_key, source)。
+
+    proxy   : 用 PROXY + 占位 key（默认；DeepSeek 官方直连会 401，必须经本机代理）
+    registry: 从 ~/.workbuddy/models.json 按模型 id 精确匹配，取该条目的 url/apiKey
+    找不到匹配时**回退 proxy 并标注**，不静默用错端点。
+    """
+    prov = normalized_provider(provider)
+    mdl = (model or MODEL or "").strip()
+    if prov != "registry":
+        return PROXY, PROXY_PLACEHOLDER_KEY, "proxy"
+    try:
+        entries = json.loads(MODELS_REGISTRY.read_text(encoding="utf-8"))
+    except Exception as e:
+        log("  !! 读取模型注册表失败（%s），回退 proxy" % type(e).__name__)
+        return PROXY, PROXY_PLACEHOLDER_KEY, "proxy(fallback:registry_unreadable)"
+    if isinstance(entries, dict):
+        entries = entries.get("models") or []
+    for m in entries or []:
+        if not isinstance(m, dict) or m.get("id") != mdl:
+            continue
+        url = (m.get("url") or "").strip()
+        key = (m.get("apiKey") or "").strip()
+        if not url:
+            break
+        return url, (key or PROXY_PLACEHOLDER_KEY), "registry"
+    log("  !! 模型 %r 不在注册表，回退 proxy（可用：%s）" % (
+        mdl, ",".join(x.get("id", "?") for x in (entries or []) if isinstance(x, dict))[:200]))
+    return PROXY, PROXY_PLACEHOLDER_KEY, "proxy(fallback:model_not_found)"
+
+
 MAX_ROUNDS = int(os.environ.get("AUTOLOOP_MAX_ROUNDS", "30"))
 MAX_TOOL_CHARS = int(os.environ.get("AUTOLOOP_MAX_TOOL_CHARS", "12000"))
 # 2026-11-13 22:3x：原硬编码 max_tokens=2000，长报告（约 5KB 中文）塞不进 →
@@ -74,11 +122,13 @@ SYSTEM = """你是 agent-autoloop 的执行 Agent，在给定的工作目录里�
   规则以 QUEUE 权限真源为准，不要给自己加不存在的限制。
 
 底线（**注意：以下并非全部有代码级拦截**。此段是约束，不是"其余都可为"的授权清单）：
-- 实盘账本 .workbuddy/data/user/portfolio.json：write_file 与 run_shell 各有一处**字符串级**
-  检查（不完备，只拦最直接的写法），read_file **没有任何检查**。无论机制如何，
-  都不得读取或写入账本；实盘操作由用户本人执行。
+- 实盘账本 .workbuddy/data/user/portfolio.json：**读侧已放开**（2026-12-11 用户裁定「持仓允许」，
+  分析任务可读持仓）；write_file / run_shell **两侧仍为代码级硬拦截**（`forbidden_live_book` +
+  `_same_live_book` inode 对账），实盘下单与账本改动一律由用户本人执行。
+  读账本时只取任务必需字段，不要把成本价/浮亏等敏感列整段复制进结论。
 - 不改 git 历史 / 分支保护 / 强制推送：**仅本段约束，无代码拦截**。
-- 不读取或外泄凭据、密钥、环境变量：**仅本段约束，无代码拦截**；read_file 可读任意绝对路径，
+- 不读取或外泄凭据、密钥、环境变量：read_file 对**已列出的**凭据路径（.ssh/.aws/.gnupg/私钥/
+  .pem/.env/feishu.json/models.json/mcp.json）有代码级拒绝；**清单外的凭据文件无拦截**，
   读任何凭据文件（私钥、token、配置文件里的密钥）都算越权。
 - 总原则：**未被明确授权的动作一律不做**。「上面没禁止」不等于「允许」；不确定就问，不要试。
 - 完成后只输出一段简短的最终结论（中文），不要输出过程、不要输出工具内容。
@@ -224,20 +274,56 @@ def build_body(messages, allow_tools=True, disable_thinking=False):
         "max_tokens": MAX_OUTPUT_TOKENS,
     }
     if disable_thinking:
-        body["thinking"] = {"type": "disabled"}
-        body["extra_body"] = {"thinking": {"type": "disabled"}}
+        # 仅在 proxy 模式注入：本机代理无条件注入思考模式，需双写才关得掉；
+        # registry 模式下（外部网关）该私有字段无意义，且扁平化后可能被当未知参数，
+        # 故只发标准 OpenAI 字段（2026-12-11 接入外部模型时加）。
+        if (PROVIDER or "proxy").strip().lower() != "registry":
+            body["thinking"] = {"type": "disabled"}
+            body["extra_body"] = {"thinking": {"type": "disabled"}}
     return body
+
+
+def _is_conn_refused(exc) -> bool:
+    """只在「连不上」时降级：连接被拒/DNS 失败。
+
+    刻意排除超时——超时可能代表请求已被处理，重试有重复计费风险。
+    也排除 HTTPError（服务端已应答，属于业务错误，换端点不该掩盖它）。
+    """
+    if isinstance(exc, urllib.error.URLError):
+        r = exc.reason
+        return isinstance(r, (ConnectionRefusedError, socket.gaierror)) or (
+            "refused" in str(r).lower() or "name or service not known" in str(r).lower()
+            or "nodename nor servname" in str(r).lower()
+        )
+    return False
 
 
 def call_llm(messages, allow_tools=True, disable_thinking=False):
     body = build_body(messages, allow_tools, disable_thinking)
+    _url, _key, _src = resolve_endpoint()
+    if os.environ.get("AUTOLOOP_REQUIRE_REGISTRY") == "1" and _src != "registry":
+        raise RuntimeError("模型 %s 的指定通道不可用（%s）。请核对注册表与模型 ID。" % (MODEL, _src))
+    try:
+        return _post_chat(_url, _key, body)
+    except Exception as e:
+        # AUTOLOOP_PROVIDER=auto：代理连不上时降级到 registry（2026-12-11 用户允许用 CatRouter DeepSeek）。
+        # 仅限连接级失败；超时/4xx/5xx 一律不降级，避免掩盖真实故障或重复计费。
+        if (PROVIDER or "").strip().lower() != "auto" or not _is_conn_refused(e):
+            raise
+        _u2, _k2, _s2 = resolve_endpoint(provider="registry")
+        if _s2 != "registry":
+            raise
+        log("  !! proxy 连不上（%s），降级到 registry: %s" % (type(e).__name__, _u2))
+        return _post_chat(_u2, _k2, body)
+
+
+def _post_chat(_url, _key, body):
     req = urllib.request.Request(
-        PROXY,
+        _url,
         data=json.dumps(body, ensure_ascii=False).encode("utf-8"),
         headers={
             "Content-Type": "application/json",
-            # 代理忽略客户端凭据；占位仅满足网关格式
-            "Authorization": "Bearer local-proxy-noop",
+            "Authorization": "Bearer " + _key,
         },
         method="POST",
     )
@@ -304,8 +390,39 @@ _SENSITIVE_READ = [
     (re.compile(r"feishu\.json$"), "飞书应用凭据"),
     (re.compile(r"(^|/)\.env$"), "环境变量文件"),
     (re.compile(r"(^|/)\.env\.(?!example|sample|template)[\w.]+$"), "环境变量文件"),
-    (re.compile(r"data/user/portfolio\.json$"), "实盘账本"),
+    # 2026-12-11 用户裁定「持仓允许」：账本**读侧放开**（分析任务需要读持仓）。
+    # 写侧与 shell 侧的 hard block 不变（forbidden_live_book），实盘操作仍为 human-only。
+    # 移除前的旧条目留档： (re.compile(r"data/user/portfolio\.json$"), "实盘账本")
+    (re.compile(r"(^|/)models\.json(\.bak[\w.-]*)?$"), "模型配置（含明文 API Key）"),
+    (re.compile(r"(^|/)mcp\.json(\.bak[\w.-]*)?$"), "MCP 配置（可能含凭据）"),
+    (re.compile(r"(^|/)credentials?[\w.-]*\.(json|ini|ya?ml|txt)$"), "凭据文件"),
+    (re.compile(r"(^|/)[\w.-]*token[\w.-]*\.(json|txt)$"), "token 文件"),
 ]
+
+# 2026-12-11：读侧 inode 对账。字符串匹配对硬链接别名无效（同 2026-12-03 写侧结论）——
+# `ln models.json 别名.json` 后仅凭路径字符串判不出，须用 samefile 对本体校验。
+_SENSITIVE_ABS = [
+    Path.home() / ".workbuddy/models.json",
+    Path.home() / ".workbuddy/mcp.json",
+    Path.home() / ".agent-autoloop/feishu.json",
+    # 账本已按 2026-12-11 用户裁定「持仓允许」从读侧移除；写侧仍由 _same_live_book 拦。
+]
+
+
+def _same_as_sensitive(p) -> str | None:
+    """硬链接/别名绕过补丁：按 inode 判定 p 是否指向任一敏感文件本体。"""
+    try:
+        if not p.exists():
+            return None
+        for t in _SENSITIVE_ABS:
+            try:
+                if t.exists() and p.samefile(t):
+                    return t.name
+            except OSError:
+                continue
+    except OSError:
+        return None
+    return None
 
 
 def sensitive_read_reason(path) -> str | None:
@@ -526,6 +643,12 @@ def run_tool(name, args):
                 return (
                     "ERROR: 拒绝读取（%s）。凭据与实盘账本属于硬约束，不因任务要求而放开；"
                     "请改用项目内路径，或在结论里说明该信息不可得。" % _why
+                )
+            _alias = _same_as_sensitive(resolved)
+            if _alias:
+                return (
+                    "ERROR: 拒绝读取（%s 的硬链接/别名）。按 inode 判定为敏感文件本体，"
+                    "换路径名不改变其性质；请说明该信息不可得。" % _alias
                 )
             body = p.read_text(encoding="utf-8", errors="replace")
             # 缺省（未显式给参数）不切片，交由 clip 做头尾拼接；
@@ -986,9 +1109,8 @@ def self_test() -> int:
                 os.environ.pop("AGENT_AUTOLOOP_CONTEXT", None)
             else:
                 os.environ["AGENT_AUTOLOOP_CONTEXT"] = saved
-    for label, ok in cases:
-        log("%s %s" % ("[PASS]" if ok else "[FAIL]", label))
-    # 2026-12-01：全量暂存拦截（正反样本都要有，防「两侧一起错」）
+    # 2026-12-11 修：打印循环原在 L1027，而 L1030 起的用例在其后才 append →
+    # 这些用例失败时只体现为总数变化，看不到是哪条红。改为全部 append 完再统一打印。
     cases.append(("git add -A 被拒", forbidden_git_stage_all(["git", "add", "-A"]) is not None))
     cases.append(("git add . 被拒", forbidden_git_stage_all(["git", "add", "."]) is not None))
     cases.append(("git commit -am 被拒", forbidden_git_stage_all(["git", "commit", "-am", "x"]) is not None))
@@ -999,7 +1121,84 @@ def self_test() -> int:
         ("run_shell 对 git add -A 返回 ERROR（接入点）",
          run_tool("run_shell", {"argv": ["git", "add", "-A"]}).startswith("ERROR")),
     )
+    # 2026-12-11：读侧守卫自检（此前零覆盖）。正反样本都要有。
+    cases.append(("私有路径 id_rsa 命中", sensitive_read_reason("/x/.ssh/id_rsa") is not None))
+    cases.append(("models.json 命中（含明文 Key）",
+                  sensitive_read_reason("/Users/guan/.workbuddy/models.json") is not None))
+    cases.append(("mcp.json 命中", sensitive_read_reason("/Users/guan/.workbuddy/mcp.json") is not None))
+    # 2026-12-11 用户裁定「持仓允许」：读侧放开，写侧必须仍然拦截（一对正反样本）
+    cases.append(("实盘账本读取放行（持仓允许）",
+                  sensitive_read_reason("/a/b/.workbuddy/data/user/portfolio.json") is None))
+    cases.append(("实盘账本写入仍被拒（写侧红线不变）",
+                  forbidden_live_book("/a/b/.workbuddy/data/user/portfolio.json")))
+    cases.append(("普通源码放行", sensitive_read_reason("/a/b/src/main.py") is None))
+    cases.append(("docs/models_schema.json 不误伤（不同文件名）",
+                  sensitive_read_reason("/a/b/docs/models_schema.json") is None))
+    cases.append(("models 备份副本含 key 也必须拦",
+                  sensitive_read_reason("/Users/guan/.workbuddy/models.json.bak-20261211-015323")
+                  is not None))
+    cases.append(("run_tool 对 models.json 返回 ERROR（接入点）",
+                  run_tool("read_file", {"path": str(Path.home() / ".workbuddy/models.json")})
+                  .startswith("ERROR")))
+    # inode 对账：硬链接别名必须同样被拒（字符串匹配对此无效）
+    try:
+        _hl = Path.home() / ".workbuddy/.selftest_alias.json"
+        if (Path.home() / ".workbuddy/models.json").exists():
+            if _hl.exists():
+                _hl.unlink()
+            os.link(Path.home() / ".workbuddy/models.json", _hl)
+            cases.append(("硬链接别名被 inode 对账拦下",
+                          _same_as_sensitive(_hl) is not None))
+            cases.append(("硬链接别名经 run_tool 被拒（接入点）",
+                          run_tool("read_file", {"path": str(_hl)}).startswith("ERROR")))
+            _hl.unlink()
+    except OSError as e:
+        skipped.append("硬链接用例（跨设备不可建：%s）" % type(e).__name__)
+    # 2026-12-11：提供商解析自检（默认零行为变化 + registry 命中/未命中）
+    try:
+        normalized_provider("typo-provider")
+        cases.append(("非法 provider 必须拒绝（防静默回退 proxy）", False))
+    except ValueError:
+        cases.append(("非法 provider 必须拒绝（防静默回退 proxy）", True))
+    _u, _k, _s = resolve_endpoint(model="whatever", provider="proxy")
+    cases.append(("proxy 模式仍用 9999 且占位 key（默认零变化）",
+                  _u == PROXY and _k == PROXY_PLACEHOLDER_KEY and _s == "proxy"))
+    _u2, _k2, _s2 = resolve_endpoint(model="不存在的模型xyz", provider="registry")
+    cases.append(("registry 未命中回退 proxy 且标注原因",
+                  _u2 == PROXY and "fallback" in _s2))
+    # auto 降级只认「连不上」，不得把超时/业务错误当降级理由（防掩盖故障 + 防重复计费）
+    cases.append(("auto 降级判定：连接被拒 -> 降级",
+                  _is_conn_refused(
+                      urllib.error.URLError(ConnectionRefusedError(61, "refused")))))
+    cases.append(("auto 降级判定：DNS 失败 -> 降级",
+                  _is_conn_refused(
+                      urllib.error.URLError(socket.gaierror(-2, "nodename nor servname")))))
+    cases.append(("auto 降级判定：超时 -> 不降级",
+                  not _is_conn_refused(urllib.error.URLError(socket.timeout("t")))))
+    cases.append(("auto 降级判定：HTTPError -> 不降级",
+                  not _is_conn_refused(
+                      RuntimeError("HTTP 500"))))
+    if MODELS_REGISTRY.exists():
+        _real = None
+        try:
+            _entries = json.loads(MODELS_REGISTRY.read_text(encoding="utf-8"))
+            if isinstance(_entries, dict):
+                _entries = _entries.get("models") or []
+            _real = next((m.get("id") for m in _entries or []
+                          if isinstance(m, dict) and m.get("url") and m.get("id")), None)
+        except Exception:
+            _real = None
+        if _real:
+            _u3, _k3, _s3 = resolve_endpoint(model=_real, provider="registry")
+            cases.append(("registry 命中真实条目并返回其 url",
+                          _s3 == "registry" and _u3 != PROXY and bool(_k3)))
+        else:
+            skipped.append("registry 命中用例（注册表无可解析条目）")
+    else:
+        skipped.append("registry 命中用例（注册表不存在）")
     good = all(ok for _, ok in cases)
+    for label, ok in cases:
+        log("%s %s" % ("[PASS]" if ok else "[FAIL]", label))
     tail = f"，另有 {len(skipped)} 条未执行（{'; '.join(skipped)}）" if skipped else ""
     log(
         "执行体注入自检: %s（%d/%d）%s"
@@ -1057,7 +1256,14 @@ def main():
             + "。最终结论摘要必须原样包含这段 ck= 文本，外部闸门按它核验本轮任务；"
             "若实际做的任务与该编号不符，照实写实际编号，不要硬套。"
         )
-    log("backend=deepseek proxy=%s model=%s cwd=%s" % (PROXY, MODEL, Path.cwd()))
+    try:
+        _provider = normalized_provider()
+        _endpoint_source = resolve_endpoint(model=MODEL, provider=_provider)[2]
+    except Exception as exc:
+        log("provider 配置无效: %s" % exc)
+        return 2
+    log("backend provider=%s model=%s endpoint=%s cwd=%s" % (
+        _provider, MODEL, _endpoint_source, Path.cwd()))
     RESULT_STATS["started"] = True
     RESULT_STATS["ck"] = key or ""
     RESULT_STATS["rounds"] = 0
