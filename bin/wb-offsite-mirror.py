@@ -66,6 +66,15 @@ ITEMS = [
     "WorkBuddy/Claw/output",
     "workbuddy_data/projects",
     "WorkBuddy/*/.workbuddy/memory",
+    # 2026-12-11：资料库目录原本只匹配到 .workbuddy/memory，01_原始资料 等实际内容
+    # 全在备份之外——60 份 QECon PDF（648M，唯一副本、不可重建）此前无异地备份。
+    # 用 -not 思路不好表达，故直接纳入整个工作区目录：体积最大的 02_处理产物
+    # 是可再生产物（3.8M），纳入成本可忽略，换来「不会因新增子目录而漏备」。
+    "WorkBuddy/*/01_原始资料",
+    "WorkBuddy/*/03_知识索引",
+    "WorkBuddy/*/04_专题研究",
+    "WorkBuddy/*/05_工具脚本",
+    "WorkBuddy/*/archive",
 ]
 
 STATE_FILE = Path(os.path.expanduser("~/.local/etc/wb-offsite-mirror.state.json"))
@@ -776,14 +785,29 @@ def cmd_self_test() -> int:
     import tempfile
 
     def build(root: Path) -> Path:
-        """按真实的相对结构造源树，再整体复制成落点。"""
+        """按真实的相对结构造源树，再整体复制成落点。
+
+        ⚠️ 夹具必须覆盖 **ITEMS 里的每一项**：`expand_items()` 对空展开会留下
+        一个不存在的路径，V2「每项非空」立刻判红 → 全部用例连带失败。
+        2026-12-11 加资料库 5 个 ITEMS 时踩过：只改常量没补夹具，自检从 29/29 掉到 9/29。
+        故下面每个 ITEMS 前缀都至少造 1 个文件。
+        """
         src = root / "src"
         files = {
+            # ITEMS[0] WorkBuddy/Claw/output
             "WorkBuddy/Claw/output/report.md": b"# r\n" * 50,
             "WorkBuddy/Claw/output/2026/x.json": b'{"a":1}',
+            # ITEMS[1] workbuddy_data/projects
             "workbuddy_data/projects/p1/s1.jsonl": b"line\n" * 100,
             "workbuddy_data/projects/p2/s2.jsonl": b"x" * 4096,
+            # ITEMS[2] WorkBuddy/*/.workbuddy/memory
             "WorkBuddy/ws1/.workbuddy/memory/m.md": b"m\n" * 20,
+            # 2026-12-11 新增的 5 个 ITEMS，各造 1 个文件
+            "WorkBuddy/ws1/01_原始资料/a.pdf": b"%PDF-1.4 fixture\n" * 30,
+            "WorkBuddy/ws1/03_知识索引/idx.md": b"# idx\n" * 10,
+            "WorkBuddy/ws1/04_专题研究/x.md": b"# study\n" * 10,
+            "WorkBuddy/ws1/05_工具脚本/t.py": b"print(1)\n" * 5,
+            "WorkBuddy/ws1/archive/a.bak": b"bak\n" * 5,
         }
         for rel, data in files.items():
             p = src / rel
