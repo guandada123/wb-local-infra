@@ -693,7 +693,7 @@ class TestMajiuArchiveIndex(unittest.TestCase):
 class TestRulesSnapshot(unittest.TestCase):
     """autoloop 规则真源快照（2026-11-23 纳管，审计发现）。
 
-    `~/.agent-autoloop/rules.json`（20,697 字节 / 规则 6 条 + 拍板清单 7 条 + agent 2 个 +
+    `~/.agent-autoloop/rules.json`（20,750 字节 / 规则 6 条 + 拍板清单 7 条 + agent 3 个 +
     通道 1 个）是自主调度唯一的手写真源；
     `chflags uchg` 只防改写，**不防磁盘故障**，而它此前不在任何 git 仓
     （本仓 bin/ 只覆盖脚本，`autoloop-deepseek` 除外）。故存 `autoloop/rules.json`。
