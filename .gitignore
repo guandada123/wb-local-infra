@@ -8,3 +8,6 @@ __pycache__/
 # 改前备份（先复制→验证→再改 的留痕）。不入库：旧版已在 git 历史里。
 # 2026-12-05：备份曾直接放 bin/，被 test_all_bin_files_deployed_verbatim 判为「未部署」而红。
 .backups/
+
+# rules.json 改前备份（live 目录 ~/.agent-autoloop/ 才是一份；此处不入库防重复副本）
+autoloop/rules.json.bak-*
