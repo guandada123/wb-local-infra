@@ -945,6 +945,25 @@ def self_test() -> int:
         ("用量累计 input 含缓存且 cached 单列", t == {"input": 150, "output": 30, "cached": 60})
     )
     cases.append(("空 usage 不产生字段", accumulate_usage({}, None) == {}))
+    parsed_kind, parsed_prompt = parse_external_review_marker(
+        "[[AUTOLOOP_EXTERNAL_REVIEW:claude]]\n只处理这一段任务"
+    )
+    cases.append(("复核 marker 解析为 review 并从本地 prompt 移除",
+                  parsed_kind == "review" and parsed_prompt == "只处理这一段任务"))
+    plain_kind, plain_prompt = parse_external_review_marker("普通本地任务")
+    cases.append(("无 marker 时不启用外部复核", plain_kind is None and plain_prompt == "普通本地任务"))
+    from unittest.mock import patch  # noqa: PLC0415
+    from types import SimpleNamespace  # noqa: PLC0415
+    with patch("subprocess.run", return_value=SimpleNamespace(returncode=0, stdout="复核结果", stderr="")) as mocked:
+        reviewed = external_review("仅最终文本", "review")
+        review_call = mocked.call_args
+    cases.append(("外部复核只收到最终文本且禁用工具路由",
+                  reviewed == "复核结果" and review_call.kwargs.get("input") == "仅最终文本"
+                  and review_call.args[0][-3:] == ["--allow-external", "--kind", "review"]
+                  and review_call.kwargs.get("capture_output") is True))
+    with patch("subprocess.run", return_value=SimpleNamespace(returncode=1, stdout="", stderr="失败")):
+        preserved = external_review("本地最终结果", "review")
+    cases.append(("外部复核失败时保留本地结果", preserved == "本地最终结果"))
     marker = usage_marker_text({"input": 150, "output": 30, "cached": 60})
     cases.append(
         (
@@ -1228,7 +1247,73 @@ def check_workspace() -> str | None:
     return None
 
 
+def route_public_text(argv):
+    """Return None for the existing agent loop; route only caller-approved text."""
+    explicit = argv[:1] == ["--public-text"]
+    if explicit:
+        args = argv[1:]
+        dry = args[:1] == ["--dry-run"]
+        if dry:
+            args = args[1:]
+        if len(args) != 2 or os.environ.get("AUTOLOOP_MODEL"):
+            log("公开文本路由参数无效，或与固定模型入口冲突")
+            return 2
+        kind, text = args
+    else:
+        kind = os.environ.get("AUTOLOOP_TASK_KIND", "")
+        if (os.environ.get("AUTOLOOP_ALLOW_EXTERNAL") != "1"
+                or kind not in {"extract", "tag", "long", "review"}
+                or os.environ.get("AUTOLOOP_MODEL") or len(argv) != 1):
+            return None
+        dry, text = False, argv[0]
+    if kind not in {"extract", "tag", "long", "review"} or not text.strip():
+        log("公开文本路由要求非空正文及 extract/tag/long/review 类型")
+        return 2
+    helper = Path(__file__).with_name("autoloop-route")
+    if not helper.is_file():
+        log("路由组件不存在，请重新部署 autoloop-route；未切换模型")
+        return 2
+    command = [sys.executable, "-I", str(helper), "--allow-external", "--kind", kind]
+    if dry:
+        command.append("--dry-run")
+    log("task_route kind=%s mode=public-text tools=disabled" % kind)
+    return subprocess.run(command, input=text, text=True, check=False).returncode
+
+
+def parse_external_review_marker(prompt):
+    marker = "[[AUTOLOOP_EXTERNAL_REVIEW:claude]]"
+    if not prompt.startswith(marker):
+        return None, prompt
+    return "review", prompt[len(marker):].lstrip(" \n")
+
+
+def external_review(text, kind):
+    if not kind:
+        return text
+    helper = Path(__file__).with_name("autoloop-route")
+    if not helper.is_file():
+        log("外部复核组件不存在，保留本地结果")
+        return text
+    try:
+        proc = subprocess.run(
+            [sys.executable, "-I", str(helper), "--allow-external", "--kind", kind],
+            input=text, text=True, capture_output=True, check=False, timeout=150,
+        )
+    except (OSError, subprocess.TimeoutExpired) as exc:
+        log("外部复核未执行，保留本地结果: %s" % type(exc).__name__)
+        return text
+    if proc.returncode != 0 or not proc.stdout.strip():
+        log("外部复核失败，保留本地结果（rc=%d）" % proc.returncode)
+        return text
+    log("外部复核完成，替换最终文本（kind=%s）" % kind)
+    return proc.stdout.strip()
+
+
 def main():
+    if "--self-test" not in sys.argv:
+        routed = route_public_text(sys.argv[1:])
+        if routed is not None:
+            return routed
     if "--self-test" in sys.argv:
         return self_test()
     _ws_err = check_workspace()
@@ -1239,6 +1324,9 @@ def main():
         log("缺少 prompt")
         return 2
     prompt = sys.argv[1]
+    _review_kind, prompt = parse_external_review_marker(prompt)
+    if _review_kind:
+        log("external_review_requested kind=%s" % _review_kind)
     try:
         key = dispatch_ck(prompt)
     except Exception as exc:
@@ -1326,6 +1414,8 @@ def main():
                 log("关闭思考后仍为空回执，判失败")
                 return 1
             RESULT_STATS["final_chars"] = len(final)
+            if _review_kind:
+                final = external_review(final, _review_kind)
             print(final)
             return 0
         log("第 %d 轮：%d 个工具调用" % (turn, len(calls)))
@@ -1376,6 +1466,8 @@ def main():
         log("收尾仍为空回执")
         return 1
     RESULT_STATS["final_chars"] = len(final)
+    if _review_kind:
+        final = external_review(final, _review_kind)
     print(final)
     return 0
 

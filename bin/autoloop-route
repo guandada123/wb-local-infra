@@ -1,0 +1,105 @@
+#!/usr/bin/python3 -I
+"""自动选择无工具文本模型。可信调用方用参数声明种类/权限；正文只从 stdin 读取。"""
+from __future__ import annotations
+
+import argparse
+import http.client
+import json
+import sys
+from pathlib import Path
+
+DS = 'deepseek-v4-flash'
+GPT = 'gpt-6.2-astra'
+CLAUDE = 'claude-sonnet-5-5'
+MODELS = {'extract': GPT, 'tag': GPT, 'long': CLAUDE, 'review': CLAUDE}
+INSTRUCTIONS = {
+    'extract': '从正文抽取事实，返回 JSON 对象；缺失值用 null，不虚构。',
+    'tag': '为正文打主题标签，只输出 JSON 字符串数组。',
+    'long': '整理正文，写出结构清晰的长文，不虚构事实。',
+    'review': '独立复核正文，分开指出事实、疑点与需要验证的结论。',
+}
+REGISTRY = Path.home() / '.workbuddy' / 'models.json'
+HOST = 'catrouter.net'
+PATH = '/v1/chat/completions'
+ENDPOINT = 'https://' + HOST + PATH
+MAX_INPUT = 128 * 1024
+MAX_REPLY = 1024 * 1024
+
+
+class RouteError(Exception):
+    """Only fixed, non-sensitive error messages should reach stderr."""
+
+
+def decide(kind, allow_external):
+    return MODELS.get(kind, DS) if allow_external else DS
+
+
+def registry_key(model, registry):
+    data = json.loads(registry.read_text(encoding='utf-8'))
+    entries = data.get('models') if isinstance(data, dict) else data
+    matches = [row for row in entries if isinstance(row, dict) and row.get('id') == model] if isinstance(entries, list) else []
+    if len(matches) == 1 and matches[0].get('url') == ENDPOINT:
+        key = matches[0].get('apiKey')
+        if isinstance(key, str) and key and key.isascii() and key.isprintable() and not any(c.isspace() for c in key):
+            return key
+    raise RouteError('登记项缺失、不唯一或与获准端点不符')
+
+
+def complete(kind, model, text):
+    # Direct connection: no HTTP proxies, environment-selected URLs or redirects.
+    if model == DS:
+        key = 'local-proxy-noop'
+        connection = http.client.HTTPConnection('127.0.0.1', 9999, timeout=120)
+    else:
+        key = registry_key(model, REGISTRY)
+        connection = http.client.HTTPSConnection(HOST, timeout=120)
+    instruction = INSTRUCTIONS.get(kind, '根据用户给出的任务文本作答。无法执行实际操作，不要声称已执行。')
+    body = json.dumps({'model': model, 'messages': [
+        {'role': 'system', 'content': instruction}, {'role': 'user', 'content': text},
+    ], 'stream': False}, ensure_ascii=False).encode('utf-8')
+    try:
+        connection.request('POST', PATH, body, {'Content-Type': 'application/json', 'Authorization': 'Bearer ' + key})
+        response = connection.getresponse()
+        if response.status != 200:
+            raise RouteError('模型网关 HTTP %d，未跟随重定向或切换通道' % response.status)
+        raw = response.read(MAX_REPLY + 1)
+        if len(raw) > MAX_REPLY:
+            raise RouteError('模型响应超出限制')
+        choice = json.loads(raw)['choices'][0]
+        msg = choice['message']
+        if (choice.get('finish_reason') != 'stop' or msg.get('role') != 'assistant' or msg.get('refusal') or
+                msg.get('function_call') or msg.get('tool_calls') or not isinstance(msg.get('content'), str) or not msg['content'].strip()):
+            raise RouteError('模型未返回完整文本，未执行或切换通道')
+        return msg['content']
+    finally:
+        connection.close()
+
+
+def main(argv=None):
+    parser = argparse.ArgumentParser(description=__doc__, allow_abbrev=False)
+    parser.add_argument('--kind', default='unknown', help='extract/tag/long/review；其他一律 DeepSeek')
+    parser.add_argument('--allow-external', action='store_true', help='可信调用方确认 stdin 整段可发至已登记外部网关')
+    parser.add_argument('--dry-run', action='store_true', help='只输出决策，不读 stdin/注册表、不联网')
+    args = parser.parse_args(argv)
+    model = decide(args.kind, args.allow_external)
+    if args.dry_run:
+        print(json.dumps({'model': model, 'route': 'default-proxy' if model == DS else 'external-registry'}))
+        return 0
+    try:
+        raw = sys.stdin.buffer.read(MAX_INPUT + 1)
+        if len(raw) > MAX_INPUT or not raw.strip():
+            raise RouteError('正文为空或超过 128 KiB')
+        text = raw.decode('utf-8')
+        if not text.strip():
+            raise RouteError('正文为空')
+        print(complete(args.kind, model, text))
+        return 0
+    except RouteError as exc:
+        print('路由失败：' + str(exc), file=sys.stderr)
+    except (OSError, http.client.HTTPException, ValueError, KeyError, IndexError, TypeError, AttributeError, RecursionError):
+        print('路由失败：输入、登记项、连接或协议无效；未切换通道', file=sys.stderr)
+    return 1
+
+
+if __name__ == '__main__':
+    raise SystemExit(main())
