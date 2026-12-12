@@ -65,3 +65,48 @@ python3 /Users/guan/WorkBuddy/Claw/scripts/verify_daily_report.py --date <当天
 ## 不通过 → 回滚
 
 - `to` 改回 `agent` → 快照回迁 → 提交。判定「GPT 不宜扩面」，保留现有一条规则试点。
+
+## 2026-12-12 11:1x 补充：项目自动驾驶已切 GPT（另一对话 ecb1b24，本段为风险基线）
+
+> 本文档原「通过→下一步」把项目自动驾驶列为「需先确认 400K 上下文 / 成本倍率」的候选；
+> 11:11 另一对话已直接切换（`项目自动驾驶.to: agent → agent-gpt`，提交 `ecb1b24`）。
+> 本段补齐**当时未量化的风险基线**与**回滚触发条件**，供 12-19 前后判定。判定权在另一对话。
+
+### 真实基线（hub.db 实测，2026-12-12 11:1x）
+
+| 指标 | 实测 | 对 GPT 切换的含义 |
+|---|---|---|
+| 历史轮次 | 300（全 agent/DeepSeek） | 无任何 GPT 轮次可参照 |
+| 平均输入 | 3.1M tokens/轮 | 远超市面主流上下文窗口 |
+| 峰值输入 | 7.4M tokens/轮 | 超窗口即被 API 拒绝 |
+| 缓存命中 | 平均 97% | GPT 冷缓存启动，前几轮全价计费 |
+| 单轮耗时 | 均值 177s，max 846s，50 轮中 13 轮超 180s | `agent-gpt` 的 `AUTOLOOP_TIMEOUT=180` 硬超时 → 超时重试/失败概率显著 |
+| 状态 | 280 done / 0 failed | DeepSeek 稳定性基线高 |
+
+### 结构性风险（三项叠加，非「观察看看」级别）
+
+1. **上下文**：单轮输入均值 3.1M / 峰值 7.4M tokens，gpt-6.2-astra 上下文窗口约 400K（待 API 实证），
+   输入侧每轮**只带 prompt + 首轮事实包、无历史消息累计**（执行体 messages 单轮重放），
+   但 3.1M 均值本身已超 400K 一个量级 → 高频下大概率被 API 拒绝（400/413）。
+2. **成本**：DeepSeek 缓存命中 97% 是结构性优势（同 prompt 跨轮命中）；
+   GPT 冷缓存（参照群消息研判 GPT 轮 cached 35%）下，百万级输入全价计费 → 单轮成本 2–4 倍，
+   且项目自动驾驶量级是巡检日报的 ~10 倍/日。
+3. **超时**：agent-gpt 固定 `AUTOLOOP_TIMEOUT=180`；历史 13/50 轮超 180s → 挂起/重试频率上升。
+
+### 回滚触发条件（满足任一即回滚 `to: agent-gpt → agent`）
+
+- 连续 2 轮 `failed` / `cancelled`（通道拒绝、超时、RegistryError）；
+- 24h 内 done 占比 < 70%（DeepSeek 基线 93%）；
+- 单日积分消耗 > 历史同任务 2 倍；
+- 外部闸门 `verify_autopilot_round.py` 连续 2 日非 PASS。
+
+### 观察点（不改路由，只记录）
+
+- 首轮失败率与失败原因（400/413 vs 超时 vs 通道）；
+- 冷缓存期长度（几轮后 cached 占比爬升）；
+- Claude 复核链（`agent-review` = claude-sonnet-5-5）与主写 GPT 的正交性是否保持。
+
+### 不重复建设的确认
+
+- `autoloop-claude`（247B 包装器）已部署 live 且与仓内 byte-identical，`agent-autoloop check` 通过，110 passed；
+- 补丁 `rules-20261212-1059-uncommitted.patch` 中的「Claude 复核 / 切 GPT」变更已被 ecb1b24 吸收，可归档。
